@@ -106,9 +106,9 @@ function Get-DomCells($row, [string]$Tag = 'td') {
     return $out.ToArray()
 }
 
-# fast file IO (all helpers tolerate a blank path instead of throwing .NET errors)
+# fast file IO (helpers tolerate blank paths AND directory paths gracefully)
 function Read-TextFileUtf8([string]$Path) {
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '' }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
     return [System.IO.File]::ReadAllText($Path)
 }
 function Write-TextFileUtf8([string]$Path, [string]$Content) {
@@ -117,7 +117,7 @@ function Write-TextFileUtf8([string]$Path, [string]$Content) {
 }
 function Read-CsvRows([string]$Path) {
     # returns array of PSCustomObject (faster + filterable than Import-Csv)
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return (New-Object System.Collections.Generic.List[object]).ToArray() }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return (New-Object System.Collections.Generic.List[object]).ToArray() }
     $list = New-Object System.Collections.Generic.List[object]
     $rows = Import-Csv -LiteralPath $Path
     foreach ($r in $rows) { $list.Add($r) }
@@ -129,7 +129,10 @@ function Write-CsvRows([string]$Path, $rows) {
     ($rows | ConvertTo-Csv -NoTypeInformation) -join "`r`n" | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 function Read-JsonFile([string]$Path, $default) {
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $default }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        if ($Path -and (Test-Path -LiteralPath $Path)) { Write-Log ("Read-JsonFile: path is a directory, not a file: " + $Path) }
+        return $default
+    }
     try { return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $default }
 }
 function Write-JsonFile([string]$Path, $obj) {
