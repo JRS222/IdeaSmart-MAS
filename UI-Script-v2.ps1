@@ -27,7 +27,7 @@ param(
     [switch]$SelfTest,
     [switch]$NoGui
 )
-Set-StrictMode -Version 1.0
+Set-StrictMode -Off
 $ErrorActionPreference = 'Continue'
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -35,7 +35,12 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
 
-$script:Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# script root - robust across -File, dot-source, ISE, and right-click launches
+$script:Root = ''
+if ($MyInvocation.MyCommand.Path) { $script:Root = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $script:Root -and $PSScriptRoot) { $script:Root = $PSScriptRoot }
+if (-not $script:Root) { $script:Root = (Get-Location).Path }
+$script:Root = [System.IO.Path]::GetFullPath($script:Root)
 $script:testMode = ($BuildOnly -or $SelfTest -or $NoGui)
 # config discovery mirrors the original app's convention:
 #   1. <script dir>\PartsMgmt\Config.json  (original layout)
@@ -45,6 +50,7 @@ if (-not (Test-Path -LiteralPath $script:configPath)) {
     $sideBySide = Join-Path $script:Root 'Config.json'
     if (Test-Path -LiteralPath $sideBySide) { $script:configPath = $sideBySide }
 }
+$script:configPath = [System.IO.Path]::GetFullPath($script:configPath)
 $script:config = $null
 $script:state = @{}          # caches: jobs, breaks, rows, search index...
 
@@ -4507,24 +4513,33 @@ function Run-SelfTest {
 # ==============================================================================
 # Main
 # ==============================================================================
-Initialize-Config
-if ($SelfTest) {
-    Run-SelfTest
-    return
+try {
+    Initialize-Config
+    if ($SelfTest) {
+        Run-SelfTest
+        return
+    }
+    if ($BuildOnly) {
+        # build the entire UI, then dispose without showing (validates construction)
+        Show-MainForm -NoShow
+        $script:mainForm.Dispose()
+        Write-Output 'BUILD-OK: all tabs constructed without errors'
+        return
+    }
+    if ($NoGui) {
+        Write-Output 'NO-GUI: script loaded.'
+        return
+    }
+    Show-MainForm
+    Write-Log 'Application closed'
+} catch {
+    $err = $_.Exception.Message
+    Write-Log ('STARTUP ERROR: ' + $err)
+    try {
+        [System.Windows.Forms.MessageBox]::Show(('The application hit a problem during startup:`r`n`r`n{0}`r`n`r`nDetails were written to UI.log next to the script.' -f $err), 'Parts Management - startup error', 'OK', 'Error')
+    } catch {}
+    Write-Error $err
 }
-if ($BuildOnly) {
-    # build the entire UI, then dispose without showing (validates construction)
-    Show-MainForm -NoShow
-    $script:mainForm.Dispose()
-    Write-Output 'BUILD-OK: all tabs constructed without errors'
-    return
-}
-if ($NoGui) {
-    Write-Output 'NO-GUI: script loaded.'
-    return
-}
-Show-MainForm
-Write-Log 'Application closed'
 
 
 
