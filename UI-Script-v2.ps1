@@ -36,7 +36,15 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
 
 $script:Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$script:configPath = Join-Path $script:Root 'Config.json'
+$script:testMode = ($BuildOnly -or $SelfTest -or $NoGui)
+# config discovery mirrors the original app's convention:
+#   1. <script dir>\PartsMgmt\Config.json  (original layout)
+#   2. <script dir>\Config.json            (config sitting next to the script)
+$script:configPath = Join-Path $script:Root 'PartsMgmt\Config.json'
+if (-not (Test-Path -LiteralPath $script:configPath)) {
+    $sideBySide = Join-Path $script:Root 'Config.json'
+    if (Test-Path -LiteralPath $sideBySide) { $script:configPath = $sideBySide }
+}
 $script:config = $null
 $script:state = @{}          # caches: jobs, breaks, rows, search index...
 
@@ -92,31 +100,34 @@ function Get-DomCells($row, [string]$Tag = 'td') {
     return $out.ToArray()
 }
 
-# fast file IO
+# fast file IO (all helpers tolerate a blank path instead of throwing .NET errors)
 function Read-TextFileUtf8([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '' }
     return [System.IO.File]::ReadAllText($Path)
 }
 function Write-TextFileUtf8([string]$Path, [string]$Content) {
+    if (-not $Path) { Write-Log 'Write-TextFileUtf8: blank path ignored'; return }
     [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($false)))
 }
 function Read-CsvRows([string]$Path) {
-    # returns List[PSCustomObject] (faster + filterable than Import-Csv)
-    if (-not (Test-Path -LiteralPath $Path)) { return (New-Object System.Collections.Generic.List[object]) }
+    # returns array of PSCustomObject (faster + filterable than Import-Csv)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return (New-Object System.Collections.Generic.List[object]).ToArray() }
     $list = New-Object System.Collections.Generic.List[object]
     $rows = Import-Csv -LiteralPath $Path
     foreach ($r in $rows) { $list.Add($r) }
     return $list.ToArray()
 }
 function Write-CsvRows([string]$Path, $rows) {
+    if (-not $Path) { Write-Log 'Write-CsvRows: blank path ignored'; return }
     if ($rows.Count -eq 0) { Write-TextFileUtf8 $Path ''; return }
     ($rows | ConvertTo-Csv -NoTypeInformation) -join "`r`n" | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 function Read-JsonFile([string]$Path, $default) {
-    if (-not (Test-Path -LiteralPath $Path)) { return $default }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $default }
     try { return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $default }
 }
 function Write-JsonFile([string]$Path, $obj) {
+    if (-not $Path) { Write-Log 'Write-JsonFile: blank path ignored'; return }
     ($obj | ConvertTo-Json -Depth 12) | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 function New-List { return (New-Object System.Collections.Generic.List[object]) }
@@ -124,7 +135,9 @@ function New-List { return (New-Object System.Collections.Generic.List[object]) 
 function Get-PropertyNames($obj) {
     $out = New-Object System.Collections.Generic.List[string]
     if ($obj) {
-        foreach ($p in $obj.PSObject.Properties) { $out.Add($p.Name) }
+        foreach ($p in $obj.PSObject.Properties) {
+            if ($p.MemberType -eq 'NoteProperty') { $out.Add($p.Name) }
+        }
     }
     return $out.ToArray()
 }
@@ -292,9 +305,28 @@ function New-DefaultConfigObject([string]$Root) {
 function Initialize-Config {
     $config = Read-JsonFile $script:configPath $null
     if (-not $config) {
-        $config = New-DefaultConfigObject $script:Root
-        Write-JsonFile $script:configPath $config
-        Write-Log 'Wrote a new Config.json (defaults). Point RootDirectory at your PartsMgmt folder.'
+        if ($script:testMode) {
+            # tests: in-memory defaults, never write a config file
+            $script:configPath = Join-Path $env:TEMP 'pm_v2_test_config.json'
+            $config = New-DefaultConfigObject $script:Root
+        } else {
+            # first run: create a default config the way the original app did
+            $rootDir = Join-Path $script:Root 'PartsMgmt'
+            if (-not (Test-Path -LiteralPath $rootDir)) {
+                try {
+                    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+                    $dlg.Description = 'Select your PartsMgmt data folder (or Cancel to use the default location):'
+                    if ($dlg.ShowDialog() -eq 'OK') { $rootDir = $dlg.SelectedPath }
+                    $dlg.Dispose()
+                } catch {}
+            }
+            $config = New-DefaultConfigObject $rootDir
+            $script:configPath = Join-Path $script:Root 'PartsMgmt\Config.json'
+            $cfgDir = Split-Path -Parent $script:configPath
+            if (-not (Test-Path -LiteralPath $cfgDir)) { [void](New-Item -ItemType Directory -Path $cfgDir -Force) }
+            Write-JsonFile $script:configPath $config
+            Write-Log ('Wrote a new config at {0} (root: {1})' -f $script:configPath, $rootDir)
+        }
     }
     $defaults = New-DefaultConfigObject $config.RootDirectory
     # backfill missing keys
@@ -315,6 +347,22 @@ function Initialize-Config {
         }
     }
     if (-not $config.Ui) { $config | Add-Member -NotePropertyName 'Ui' -NotePropertyValue $defaults.Ui }
+    # if the data root no longer exists, let the user re-point it
+    if (-not (Test-Path -LiteralPath "$($config.RootDirectory)") -and -not $script:testMode) {
+        try {
+            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dlg.Description = ('The data root no longer exists: {0} Select your PartsMgmt folder:' -f $config.RootDirectory)
+            if ($dlg.ShowDialog() -eq 'OK') {
+                $config.RootDirectory = $dlg.SelectedPath
+                $config.PartsRoomDirectory = (Join-Path $config.RootDirectory 'Parts Room')
+                $config.PartsBooksDirectory = (Join-Path $config.RootDirectory 'Parts Books')
+                $config.DropdownCsvsDirectory = (Join-Path $config.RootDirectory 'Dropdown CSVs')
+                Write-JsonFile $script:configPath $config
+                Write-Log ('Data root re-pointed to ' + $config.RootDirectory)
+            }
+            $dlg.Dispose()
+        } catch {}
+    }
     $script:config = $config
 }
 function Save-Config {
@@ -1664,7 +1712,10 @@ function Update-AllFiles {
 # ==============================================================================
 # Books - section merge + excel build
 # ==============================================================================
-function Get-BookSectionsPath($book) { return ([System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($book.VolumesToUrlCsvPath), 'CombinedSections')) }
+function Get-BookSectionsPath($book) {
+    if (-not $book -or -not $book.VolumesToUrlCsvPath) { return '' }
+    return ([System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName("$($book.VolumesToUrlCsvPath)"), 'CombinedSections'))
+}
 function Update-BooksFromPartsRoom {
     # matches every CombinedSections/Section N.csv against the parts room CSV
     # and stamps QTY/Location (+ book refs back into the parts room)
