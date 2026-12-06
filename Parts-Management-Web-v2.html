@@ -274,6 +274,7 @@ kbd{display:inline-block;border:1px solid var(--border);border-bottom-width:2px;
 <header id="topbar">
   <span class="apptitle">&#9881; Parts Management System <sup style="font-size:10px;opacity:.75;font-weight:400">v2</sup></span>
   <span class="chip" id="srcchip" title="Where your data is stored">&#128190; <b>Source:</b> browser storage</span>
+  <span class="chip" id="netchip" title="Intranet transport">&#128640; <b>Intranet:</b> checking...</span>
   <span class="spacer"></span>
   <label class="small" style="opacity:.85" for="themesel">Theme:</label>
   <select id="themesel">
@@ -1039,14 +1040,91 @@ async function resetData() {
   toast('Data reset.', 'warn');
 }
 
-/* ---------------- HTTP layer (USPS intranet — best effort) ---------------- */
+/* ---------------- HTTP layer (USPS intranet via local launcher) ---------------- */
+let netMode = 'direct';      /* 'same' | 'launcher' | 'direct' */
+let proxyBase = '';
+function updateNetChip() {
+  const el = $('#netchip');
+  if (!el) return;
+  if (netMode === 'same' || netMode === 'launcher') {
+    el.innerHTML = '&#128640; <b>Intranet:</b> launcher proxy &#10003;';
+    el.title = 'Live intranet fetches (eDAC/eMARS/MTSC) are relayed by the local launcher with your Windows credentials.';
+  } else {
+    el.innerHTML = '&#9888;&#65039; <b>Intranet:</b> direct (browser-blocked?)';
+    el.title = 'Browsers block direct page-to-intranet calls (CORS) even when you are on the intranet. Run Start-PartsMgmt-Web.ps1 and open the printed address, or use the Paste HTML fallbacks.';
+  }
+}
+async function detectProxy() {
+  const ping = async url => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 1600);
+    try {
+      const r = await fetch(url, { method: 'GET', signal: ctrl.signal, cache: 'no-store' });
+      clearTimeout(t);
+      if (!r.ok) return false;
+      const j = await r.json();
+      return !!(j && j.ok === true && j.app === 'pms-launcher');
+    } catch (e) { clearTimeout(t); return false; }
+  };
+  try {
+    if (location.protocol === 'http:' && (location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
+      if (await ping('/ping')) {
+        netMode = 'same'; proxyBase = '';
+        log('Launcher detected (same origin) — intranet proxy active.');
+        updateNetChip();
+        return;
+      }
+    }
+    if (await ping('http://127.0.0.1:8765/ping')) {
+      netMode = 'launcher'; proxyBase = 'http://127.0.0.1:8765';
+      log('Launcher detected at 127.0.0.1:8765 — intranet proxy active.');
+      updateNetChip();
+      return;
+    }
+  } catch (e) {}
+  netMode = 'direct';
+  log('No launcher detected — direct browser fetches (intranet servers usually block these; use Paste HTML fallbacks or run Start-PartsMgmt-Web.ps1).');
+  updateNetChip();
+}
+async function proxyFetch(url, method, form, timeoutMs) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), (timeoutMs || 45000) + 10000);
+  let resp;
+  try {
+    resp = await fetch(proxyBase + '/fetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: url, method: method || 'GET', form: form || null, timeoutSec: Math.round((timeoutMs || 45000) / 1000) }),
+      signal: ctrl.signal
+    });
+  } catch (e) {
+    clearTimeout(t);
+    throw new Error('The launcher is not responding (' + e.message + '). Is Start-PartsMgmt-Web.ps1 still running?');
+  }
+  clearTimeout(t);
+  let j = null;
+  try { j = await resp.json(); } catch (e) { throw new Error('The launcher returned an invalid response.'); }
+  if (!j || j.ok !== true) {
+    throw new Error(j && j.error ? j.error : ('Launcher fetch failed (HTTP ' + ((j && j.status) || 0) + ')'));
+  }
+  return { status: j.status || 200, text: String(j.text == null ? '' : j.text) };
+}
 async function httpGetText(url, opts) {
   opts = opts || {};
   const timeout = opts.timeout || 45000;
   const label = opts.label || url;
+  log('GET ' + label);
+  if (netMode !== 'direct') {
+    try {
+      const r = await proxyFetch(url, 'GET', null, timeout);
+      log('  -> ' + r.status + ', ' + r.text.length + ' chars');
+      return r;
+    } catch (e) {
+      throw new Error('Request failed (' + label + '): ' + e.message);
+    }
+  }
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
-  log('GET ' + label);
   try {
     const resp = await fetch(url, { credentials: 'include', signal: ctrl.signal, cache: 'no-store' });
     const text = await resp.text();
@@ -1056,7 +1134,8 @@ async function httpGetText(url, opts) {
     log('  GET failed: ' + label + ' — ' + e.message);
     let hint = e.message;
     if (e.name === 'AbortError') hint = 'timed out after ' + (timeout / 1000) + 's';
-    else if (e instanceof TypeError) hint = 'network/CORS blocked. This fetch requires the USPS intranet (and may need the paste fallback).';
+    else if (e instanceof TypeError) hint = 'the browser blocked this cross-origin request (CORS). This normally happens even ON the intranet when the page is opened as a local file. Fix: run Start-PartsMgmt-Web.ps1 and open the address it prints, or use the Paste HTML fallback.';
+    else hint = 'network error — ' + e.message + ' (check the intranet connection, or use the launcher / Paste HTML fallback)';
     throw new Error('Request failed (' + label + '): ' + hint);
   } finally { clearTimeout(t); }
 }
@@ -1064,9 +1143,18 @@ async function httpPostForm(url, formObj, opts) {
   opts = opts || {};
   const timeout = opts.timeout || 45000;
   const label = opts.label || url;
+  log('POST ' + label);
+  if (netMode !== 'direct') {
+    try {
+      const r = await proxyFetch(url, 'POST', formObj || {}, timeout);
+      log('  -> ' + r.status + ', ' + r.text.length + ' chars');
+      return r;
+    } catch (e) {
+      throw new Error('Request failed (' + label + '): ' + e.message);
+    }
+  }
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
-  log('POST ' + label);
   try {
     const resp = await fetch(url, {
       method: 'POST',
@@ -1083,7 +1171,8 @@ async function httpPostForm(url, formObj, opts) {
     log('  POST failed: ' + label + ' — ' + e.message);
     let hint = e.message;
     if (e.name === 'AbortError') hint = 'timed out after ' + (timeout / 1000) + 's';
-    else if (e instanceof TypeError) hint = 'network/CORS blocked. This fetch requires the USPS intranet (and may need the paste fallback).';
+    else if (e instanceof TypeError) hint = 'the browser blocked this cross-origin request (CORS). This normally happens even ON the intranet when the page is opened as a local file. Fix: run Start-PartsMgmt-Web.ps1 and open the address it prints, or use the Paste HTML fallback.';
+    else hint = 'network error — ' + e.message + ' (check the intranet connection, or use the launcher / Paste HTML fallback)';
     throw new Error('Request failed (' + label + '): ' + hint);
   } finally { clearTimeout(t); }
 }
@@ -6604,7 +6693,13 @@ Actions['ws-fetch'] = async () => {
       html: '<pre class="report">Imported ' + summary.datesParsed + ' date(s):\n' + summary.saved.map(s => '  ' + s.date + ' — ' + s.rows + ' row(s)').join('\n') + '</pre>',
       buttons: [{ text: 'OK', style: 'success' }]
     });
-  } catch (e) { toast('Fetch failed: ' + e.message, 'error', 8000); }
+  } catch (e) {
+    toast('Fetch failed: ' + e.message, 'error', 9000);
+    if (netMode === 'direct') {
+      const usePaste = await askConfirm('eDAC fetch failed', e.message + '\n\nBrowsers block direct intranet fetches from a local file.\n\nRun Start-PartsMgmt-Web.ps1 for live fetches, or open the Paste HTML dialog now?', { yes: 'Paste HTML', no: 'Not now' });
+      if (usePaste) Actions['ws-paste']();
+    }
+  }
 };
 Actions['ws-paste'] = async () => {
   const html = await pasteHtmlDialog('Paste eDAC Worksheet HTML', 'Paste the raw HTML from the eDAC Weekly Assignment Worksheet (Ctrl+U, Ctrl+A, Ctrl+C).');
@@ -6938,6 +7033,7 @@ function renderSettings(container) {
 
     /* ---- Installation / tools ---- */
     '<div class="card group"><div class="gtitle">Installation &amp; Tools</div>' +
+    '<div class="notice">Live intranet fetches (eDAC / eMARS / MTSC) need the launcher: run <b>Start-PartsMgmt-Web.ps1</b> and open the address it prints (it serves this file and relays requests with your Windows credentials). Opened as a plain local file, browsers block direct intranet calls — the Paste HTML flows still work without the launcher.</div>' +
     '<div class="toolbar">' +
     '<button class="btn success" data-action="st-migrate">Import PartsMgmt folder (migrate)</button>' +
     '<button class="btn primary" data-action="st-wizard">Run Installation Wizard</button>' +
@@ -7897,6 +7993,7 @@ async function importPartsMgmtFolder() {
 loadStore();
 applyTheme(ST.config.uiTheme || 'Default', true);
 updateSourceChip();
+detectProxy();
 Actions['undo'] = () => popUndo();
 updateUndoButton();
 loadUiState();
@@ -7955,7 +8052,8 @@ function showWelcome() {
       '<div class="welcome-card" id="w-file"><div class="ic">&#128190;</div><div class="tt">Load a data file</div><div class="dd">Open a previously exported .json data source.</div></div>' +
       '<div class="welcome-card" id="w-fresh"><div class="ic">&#10024;</div><div class="tt">Start fresh</div><div class="dd">Begin with an empty data source — fetch or import your data later.</div></div>' +
       '</div>' +
-      '<div class="faint small" style="margin-top:10px">Shortcuts: <kbd>/</kbd> search · <kbd>Ctrl+S</kbd> save · <kbd>Ctrl+Z</kbd> undo · <kbd>Esc</kbd> close dialogs</div>',
+      '<div class="faint small" style="margin-top:10px">For live intranet fetches (eDAC/eMARS/MTSC), run <b>Start-PartsMgmt-Web.ps1</b> and open the address it prints — browsers block direct calls from a local file. Paste HTML works either way.</div>' +
+      '<div class="faint small" style="margin-top:6px">Shortcuts: <kbd>/</kbd> search · <kbd>Ctrl+S</kbd> save · <kbd>Ctrl+Z</kbd> undo · <kbd>Esc</kbd> close dialogs</div>',
     buttons: [{ text: 'Close', style: '' }],
     build: api => {
       const go = fn => { api.close(); fn(); };
