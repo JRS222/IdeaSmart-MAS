@@ -529,13 +529,32 @@ class PmXlsxReader {
     static [object] OpenZip([string]$Path) {
         # PS 5.1 resolves type literals inside class bodies at PARSE time,
         # before any Add-Type / using-assembly statement can execute, so
-        # [System.IO.Compression.ZipFile] is unreachable here.  The type is
+        # [System.IO.Compression.ZipFile] is unreachable here.  The types are
         # obtained via reflection instead (GAC load, .NET Framework).
+        #
+        # The file is opened with FileShare.ReadWrite: when Excel (or the
+        # Excel COM automation) still holds the workbook, ZipFile.OpenRead's
+        # stricter FileShare.Read request fails with "being used by another
+        # process".  Reading with a permissive share lets the in-app viewer
+        # open workbooks that are simultaneously open in Excel.
         $asm = [System.Reflection.Assembly]::Load(
-            'System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
-        $zipType = $asm.GetType('System.IO.Compression.ZipFile')
-        $openRead = $zipType.GetMethod('OpenRead', [System.Type[]]@([string]))
-        return $openRead.Invoke($null, @($Path))
+            'System.IO.Compression, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
+        $zipArchiveType = $asm.GetType('System.IO.Compression.ZipArchive')
+        if ($null -eq $zipArchiveType) {
+            # Fallback: some .NET Framework builds forward this type through
+            # the FileSystem companion assembly instead.
+            $asm2 = [System.Reflection.Assembly]::Load(
+                'System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
+            $zipArchiveType = $asm2.GetType('System.IO.Compression.ZipArchive')
+        }
+        if ($null -eq $zipArchiveType) { throw "Could not load System.IO.Compression.ZipArchive." }
+        $fs = [System.IO.File]::Open(
+            $Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $ctor = $zipArchiveType.GetConstructor([System.Type[]]@([System.IO.Stream]))
+        # Single-arg Invoke overload = ConstructorInfo.Invoke(object[]);
+        # passing a null target binds the MethodBase.Invoke overload, which
+        # throws "Non-static method requires a target" for constructors.
+        return $ctor.Invoke(@($fs))
     }
 
     static [object[]] ReadWorkbook([string]$Path) {
@@ -1936,6 +1955,48 @@ tr.pm-highlight-row, tr.pm-highlight-row td {
     return ($RawHtml + "`r`n" + $inject)
 }
 
+function Open-PmFigureForCrossRefRow {
+    # Opens the drawing for ONE cross-reference result row (handbook +
+    # REF. figure) in the in-app viewer with that row's "NO." highlighted.
+    # Used by the right-click menu on the Cross Reference list.
+    param($Item)
+    if ($null -eq $Item) { return }
+
+    $handbook = "$($Item.SubItems[0].Text)"
+    $no       = "$($Item.SubItems[2].Text)"
+    $ref      = "$($Item.SubItems[4].Text)"
+    if ([string]::IsNullOrWhiteSpace($handbook) -or [string]::IsNullOrWhiteSpace($ref)) { return }
+
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    $bookProp = if ($cfg -and $cfg.Books) { $cfg.Books.PSObject.Properties[$handbook] } else { $null }
+    $volumesCsvPath = if ($bookProp) { $bookProp.Value.VolumesToUrlCsvPath } else { '' }
+    $bookDir = Get-PmBookDirectory -BookName $handbook -VolumesToUrlCsvPath $volumesCsvPath -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+    $htmlFilePath = Join-Path $bookDir "HTML and CSV Files\$ref.html"
+
+    if (-not (Test-Path $htmlFilePath)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Figure file not found:`r`n$htmlFilePath",
+            "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        return
+    }
+
+    try {
+        $raw     = [System.IO.File]::ReadAllText($htmlFilePath)
+        $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items @($no)
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
+        if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
+        $safeFig = ($ref -replace '[^\w\-]', '_')
+        $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
+        [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+        Show-PmHtmlViewer -Title "Figure $ref — $handbook" -Path $tmpPath
+    } catch {
+        Write-Log "Open-PmFigureForCrossRefRow failed: $($_.Exception.Message)"
+        [System.Windows.Forms.MessageBox]::Show(
+            "Failed to open figure:`r`n$($_.Exception.Message)",
+            "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    }
+}
+
 function Show-PmHtmlViewer {
     # In-app HTML viewer.  -Path loads a file; -Html renders a string.
     param(
@@ -2145,7 +2206,7 @@ function Show-PmSpreadsheetViewer {
             $updated = if ($ext -eq '.xlsx') { @([PmXlsxReader]::ReadWorkbook($Path)) } else { @([PmCsvReader]::ReadFile($Path)) }
             if ($updated.Count -gt 0) {
                 $tabs.TabPages.Clear()
-                Add-PmSheetTabs -Tabs $tabs -Sheets $updated -StatusLabel $status
+                Add-PmSheetTabs -Tabs $tabs -Sheets $updated -StatusLabel $status -GridDecorator { param($g, $n) Add-PmGridCopyMenu -Grid $g }
             }
         } catch {
             [System.Windows.Forms.MessageBox]::Show("Reload failed: $($_.Exception.Message)", "Spreadsheet Viewer", "OK", "Error")
@@ -2157,7 +2218,7 @@ function Show-PmSpreadsheetViewer {
     $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
     $toolbar.Controls.Add($btnClose)
 
-    Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status
+    Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status -GridDecorator { param($g, $n) Add-PmGridCopyMenu -Grid $g }
     $status.Text = "Read-only view — $([System.IO.Path]::GetFullPath($Path)) — use Open in Excel to edit."
 
     $viewers = $script:pmSpreadViewers
@@ -2171,11 +2232,215 @@ function Show-PmSpreadsheetViewer {
     $form.Show()
 }
 
+function Get-PmBookSectionSheets {
+    # Builds the {Name, Headers, Rows} sheet shape for every CombinedSections
+    # CSV of a parts book — the exact data the .xlsx workbooks mirror.  This
+    # is the "excel-less" source for the in-app book view: no Excel, no file
+    # locks, and it reflects the same CSVs Update-PartsBooks refreshes.
+    param(
+        [Parameter(Mandatory)][string]$BookName,
+        [string]$VolumesToUrlCsvPath = '',
+        [string]$BookDirectory = ''
+    )
+
+    $bookDir = if ($BookDirectory) { $BookDirectory }
+               else { Get-PmBookDirectory -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath }
+    $dir = Join-Path $bookDir 'CombinedSections'
+    $sheets = New-Object System.Collections.ArrayList
+    if (-not (Test-Path $dir)) { return ,$sheets.ToArray() }
+
+    $files = @(Get-ChildItem -Path $dir -Filter 'Section *.csv' -File |
+        Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
+
+    foreach ($f in $files) {
+        $headers = $null
+        $rows = New-Object System.Collections.Generic.List[object[]]
+        try {
+            $data = @(Import-Csv -Path $f.FullName)
+            if ($data.Count -gt 0) { $headers = [string[]]@($data[0].PSObject.Properties.Name) }
+            foreach ($row in $data) {
+                $vals = New-Object object[] $headers.Count
+                for ($c = 0; $c -lt $headers.Count; $c++) { $vals[$c] = "$($row.($headers[$c]))" }
+                $rows.Add($vals)
+            }
+        } catch {
+            Write-Log "Get-PmBookSectionSheets: $($f.Name) read failed — $($_.Exception.Message)"
+        }
+        [void]$sheets.Add([pscustomobject]@{
+            Name    = $f.BaseName
+            Headers = $(if ($headers) { $headers } else { @('A') })
+            Rows    = $rows
+        })
+    }
+    return ,$sheets.ToArray()
+}
+
+function Show-PmBookTableViewer {
+    # In-app, excel-less view of one parts book: one tab per CombinedSections
+    # CSV, rendered directly from the CSVs (the .xlsx workbooks are only a
+    # mirror of these files).  This avoids Excel entirely for viewing — no
+    # COM startup cost and no "file in use" locks.  Right-click offers
+    # Copy / Select all / View Figure (REF. -> the figure HTML).
+    param(
+        [Parameter(Mandatory)][string]$BookName,
+        [string]$VolumesToUrlCsvPath = '',
+        [string]$BookDirectory = ''
+    )
+
+    $bookDir = if ($BookDirectory) { $BookDirectory }
+               else { Get-PmBookDirectory -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath }
+
+    # Reuse an already-open viewer for the same book.
+    if (-not $script:pmBookViewers) { $script:pmBookViewers = @{} }
+    $key = $BookName.ToLowerInvariant()
+    if ($script:pmBookViewers.ContainsKey($key)) {
+        $existing = $script:pmBookViewers[$key]
+        if ($existing -and -not $existing.IsDisposed) {
+            $existing.WindowState = 'Normal'; $existing.Activate(); $existing.BringToFront(); return
+        }
+    }
+
+    $sheets = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $BookDirectory)
+    if ($sheets.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "No section data found for:`r`n$BookName`r`n`r`nRun 'Update Parts Books' or 'Create Parts Book' first.",
+            "Parts Book", "OK", "Warning")
+        return
+    }
+
+    # Optional legacy workbook for the "Open in Excel" escape hatch.
+    $xlsxPath = Get-ChildItem -Path $bookDir -Filter "*.xlsx" -File -ErrorAction SilentlyContinue |
+                Select-Object -First 1 -ExpandProperty FullName
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "$BookName — Parts Book"
+    $form.Size = New-Object System.Drawing.Size(1100, 760)
+    $form.MinimumSize = New-Object System.Drawing.Size(640, 480)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'Sizable'
+    $form.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    # Dock order: Fill first, then Bottom, then Top LAST.
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs.Dock = 'Fill'
+    $tabs.Multiline = $true
+    $tabs.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $form.Controls.Add($tabs)
+
+    $status = New-Object System.Windows.Forms.Label
+    $status.Dock = 'Bottom'
+    $status.Height = 22
+    $status.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $status.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+    $status.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
+    $status.Padding = New-Object System.Windows.Forms.Padding(8, 0, 0, 0)
+    $form.Controls.Add($status)
+
+    $toolbar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $toolbar.Dock = 'Top'
+    $toolbar.Height = 46
+    $toolbar.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+    $toolbar.WrapContents = $false
+    $toolbar.AutoScroll = $true
+    $toolbar.Padding = New-Object System.Windows.Forms.Padding(8, 7, 8, 0)
+    $toolbar.BackColor = [System.Drawing.Color]::FromArgb(236,240,241)
+    $form.Controls.Add($toolbar)
+
+    if ($xlsxPath) {
+        $btnExcel = New-Button "Open in Excel" {
+            try { Start-Process $xlsxPath } catch {
+                [System.Windows.Forms.MessageBox]::Show("Could not open Excel: $($_.Exception.Message)", "Parts Book", "OK", "Warning")
+            }
+        } -Style 'Secondary' -Width 120 -Height 28 -TextAlign MiddleCenter
+        $btnExcel.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
+        $toolbar.Controls.Add($btnExcel)
+    }
+
+    $btnFolder = New-Button "Open Book Folder" {
+        try { if (Test-Path $bookDir) { Start-Process $bookDir } }
+        catch { }
+    } -Style 'Ghost' -Width 140 -Height 28 -TextAlign MiddleCenter
+    $btnFolder.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
+    $toolbar.Controls.Add($btnFolder)
+
+    $btnReload = New-Button "Reload" {
+        try {
+            $fresh = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $BookDirectory)
+            if ($fresh.Count -gt 0) {
+                $tabs.TabPages.Clear()
+                Add-PmSheetTabs -Tabs $tabs -Sheets $fresh -StatusLabel $status -GridDecorator $gridDecorator
+            }
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("Reload failed: $($_.Exception.Message)", "Parts Book", "OK", "Error")
+        }
+    } -Style 'Ghost' -Width 90 -Height 28 -TextAlign MiddleCenter
+    $btnReload.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
+    $toolbar.Controls.Add($btnReload)
+
+    $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
+    $toolbar.Controls.Add($btnClose)
+
+    # ---- per-grid context menu: copy + "View Figure" from the REF. column --
+    $gridDecorator = {
+        param($Grid, $SheetName)
+        Add-PmGridCopyMenu -Grid $Grid -ExtraBuilder {
+            param($Menu)
+            $sep = New-Object System.Windows.Forms.ToolStripSeparator
+            [void]$Menu.Items.Add($sep)
+            $miFig = New-Object System.Windows.Forms.ToolStripMenuItem("View Figure for Row")
+            [void]$Menu.Items.Add($miFig)
+            $miFig.Add_Click({
+                try {
+                    if ($Grid.SelectedCells.Count -eq 0) { return }
+                    $refCol = -1
+                    for ($c = 0; $c -lt $Grid.Columns.Count; $c++) {
+                        if ("$($Grid.Columns[$c].HeaderText)" -match '^REF\.?') { $refCol = $c; break }
+                    }
+                    if ($refCol -lt 0) {
+                        [System.Windows.Forms.MessageBox]::Show("This sheet has no REF. column.", "Parts Book", "OK", "Information")
+                        return
+                    }
+                    $v = "$($Grid.Rows[$Grid.SelectedCells[0].RowIndex].Cells[$refCol].Value)"
+                    if ($v -notmatch 'Figure\s+\d+-\d+') {
+                        [System.Windows.Forms.MessageBox]::Show("This row has no figure reference.", "Parts Book", "OK", "Information")
+                        return
+                    }
+                    $fig = ($v -replace '\.(csv|html)$', '').Trim()
+                    $htmlPath = Join-Path $bookDir "HTML and CSV Files\$fig.html"
+                    if (-not (Test-Path $htmlPath)) {
+                        [System.Windows.Forms.MessageBox]::Show("Figure file not found:`r`n$htmlPath", "Parts Book", "OK", "Warning")
+                        return
+                    }
+                    Show-PmHtmlViewer -Title "Figure $fig — $BookName" -Path $htmlPath
+                } catch {
+                    Write-Log "Parts Book figure view failed: $($_.Exception.Message)"
+                }
+            }.GetNewClosure())
+        }.GetNewClosure()
+    }.GetNewClosure()
+
+    Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status -GridDecorator $gridDecorator
+    $status.Text = "Sections rendered from CombinedSections CSVs — $($sheets.Count) section(s) — right-click a row for Copy / View Figure."
+
+    $viewers = $script:pmBookViewers
+    $form.Add_FormClosed({
+        try { if ($viewers) { [void]$viewers.Remove($key) } } catch { }
+    }.GetNewClosure())
+
+    $script:pmBookViewers[$key] = $form
+    Apply-UiTheme -Root $form
+    if ($global:PM_HEADLESS) { return $form }
+    $form.Show()
+}
+
 function Add-PmSheetTabs {
     # Builds one read-only DataGridView tab per sheet (shared by the initial
     # load and the Reload button).  Rows are capped so a pathological file
-    # can't hang the UI.
-    param($Tabs, $Sheets, $StatusLabel, [int]$MaxRows = 20000)
+    # can't hang the UI.  $GridDecorator (optional) is invoked once per grid
+    # as  & $GridDecorator $grid <sheetName>  so callers can attach context
+    # menus or extra wiring.
+    param($Tabs, $Sheets, $StatusLabel, [int]$MaxRows = 20000, [scriptblock]$GridDecorator = $null)
 
     foreach ($sheet in @($Sheets)) {
         $dt = New-Object System.Data.DataTable
@@ -2223,6 +2488,8 @@ function Add-PmSheetTabs {
         $grid.AutoSizeColumnsMode = [System.Windows.Forms.DataGridViewAutoSizeColumnsMode]::DisplayedCells
         $grid.AutoSizeRowsMode = [System.Windows.Forms.DataGridViewAutoSizeRowsMode]::None
 
+        if ($null -ne $GridDecorator) { & $GridDecorator $grid "$($sheet.Name)" }
+
         $tab = New-Object System.Windows.Forms.TabPage
         $tab.Text = "$($sheet.Name)"
         if ($truncated) { $tab.Text += " *" }
@@ -2234,6 +2501,119 @@ function Add-PmSheetTabs {
         $first = @($Sheets)[0]
         $StatusLabel.Text = "Sheet: $($first.Name) — $($first.Headers.Count) columns"
     }
+}
+
+function Set-PmClipboardText {
+    # Clipboard write with a retry — the clipboard can transiently fail when
+    # another process (Explorer, Excel) holds it.
+    param([string]$Text)
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try { [System.Windows.Forms.Clipboard]::SetText($Text); return $true }
+        catch { Start-Sleep -Milliseconds 80 }
+    }
+    return $false
+}
+
+function Add-PmGridCopyMenu {
+    # Right-click menu for the in-app table grids: copy the selected cells,
+    # copy the row under the cursor, select all.  $ExtraBuilder (optional)
+    # is invoked with the ContextMenuStrip so callers can add their own
+    # items (e.g. "View Figure").
+    param([System.Windows.Forms.DataGridView]$Grid, [scriptblock]$ExtraBuilder = $null)
+
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $miCopyCells = New-Object System.Windows.Forms.ToolStripMenuItem("Copy selected cell(s)")
+    $miCopyRow   = New-Object System.Windows.Forms.ToolStripMenuItem("Copy entire row")
+    $miSelectAll = New-Object System.Windows.Forms.ToolStripMenuItem("Select all")
+
+    $miCopyCells.Add_Click({
+        try {
+            if ($Grid.SelectedCells.Count -eq 0) { return }
+            $content = $Grid.GetClipboardContent()
+            if ($content) { [System.Windows.Forms.Clipboard]::SetDataObject($content, $true) }
+        } catch { }
+    }.GetNewClosure())
+    $miCopyRow.Add_Click({
+        try {
+            if ($Grid.SelectedCells.Count -eq 0) { return }
+            $rowIdx = $Grid.SelectedCells[0].RowIndex
+            $cells  = @()
+            foreach ($cell in $Grid.Rows[$rowIdx].Cells) {
+                $cells += "$($cell.Value)"
+            }
+            [void](Set-PmClipboardText -Text ($cells -join "`t"))
+        } catch { }
+    }.GetNewClosure())
+    $miSelectAll.Add_Click({
+        try { $Grid.SelectAll() } catch { }
+    }.GetNewClosure())
+
+    [void]$menu.Items.Add($miCopyCells)
+    [void]$menu.Items.Add($miCopyRow)
+    [void]$menu.Items.Add($miSelectAll)
+    if ($null -ne $ExtraBuilder) { & $ExtraBuilder $menu }
+    $Grid.ContextMenuStrip = $menu
+}
+
+function Add-PmListRightClickSelect {
+    # Makes right-click select the row under the cursor first, so context
+    # menus act on the row the user actually clicked.
+    param([System.Windows.Forms.ListView]$ListView)
+    $ListView.Add_MouseUp({
+        param($sender, $e)
+        if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }
+        $hit = $sender.HitTest($e.Location)
+        if ($hit.Item) {
+            $hit.Item.Selected = $true
+            $hit.Item.Focused = $true
+        }
+    })
+}
+
+function New-PmContextMenuItem {
+    # One right-click menu item.  $Def is a hashtable:
+    #   @{ Text='Copy NSN'; Column=3; Copy=$true }          -> copies that column
+    #   @{ Text='Do X'; Script={ param($Lv) ... } }         -> script gets the ListView
+    #   @{ Text='-' }                                       -> separator
+    # This lives in its own function so every invocation gets a fresh scope —
+    # the click handler then captures THIS call's $Def/$Lv/$col instead of a
+    # loop variable that would be overwritten by the next iteration.
+    param($ParentMenu, $Def, [System.Windows.Forms.ListView]$Lv)
+
+    if ("$($Def.Text)" -eq '-') {
+        [void]$ParentMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        return
+    }
+    $mi  = New-Object System.Windows.Forms.ToolStripMenuItem("$($Def.Text)")
+    $col = if ($Def.ContainsKey('Column')) { [int]$Def.Column } else { 0 }
+    if ($Def.Copy) {
+        $mi.Add_Click({
+            try {
+                $sel = $Lv.SelectedItems
+                if ($sel.Count -gt 0) { [void](Set-PmClipboardText -Text "$($sel[0].SubItems[$col].Text)") }
+            } catch { }
+        })
+    } elseif ($Def.Script) {
+        $mi.Add_Click({
+            try { & $Def.Script $Lv }
+            catch { Write-Log "Context menu action failed: $($_.Exception.Message)" }
+        })
+    }
+    [void]$ParentMenu.Items.Add($mi)
+}
+
+function Add-PmListViewContextMenu {
+    # Builds + attaches a right-click menu to a ListView from a list of
+    # item definitions (see New-PmContextMenuItem).  Right-click first
+    # selects the row under the cursor.
+    param([System.Windows.Forms.ListView]$ListView, [array]$Items)
+
+    Add-PmListRightClickSelect -ListView $ListView
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    foreach ($def in @($Items)) {
+        New-PmContextMenuItem -ParentMenu $menu -Def $def -Lv $ListView
+    }
+    $ListView.ContextMenuStrip = $menu
 }
 
 ################################################################################
@@ -10777,13 +11157,15 @@ function Setup-JobLogSubTab {
         Refresh-WorkBudget
     })
 
-    $rmBreakBtn.Add_Click({
-        $sel = $script:breaksListView.SelectedItems
+    $doRemoveBreak = {
+        param($Lv)
+        $sel = $Lv.SelectedItems
         if ($sel.Count -eq 0) {
             [System.Windows.Forms.MessageBox]::Show("Select a break to remove.", "Breaks", "OK", "Information")
             return
         }
-        $breakId = $sel[0].Tag.id
+        $breakId = "$($sel[0].Tag.id)"
+        if ([string]::IsNullOrWhiteSpace($breakId)) { return }
         $answer = [System.Windows.Forms.MessageBox]::Show(
             "Remove this break?", "Confirm",
             [System.Windows.Forms.MessageBoxButtons]::YesNo,
@@ -10791,11 +11173,13 @@ function Setup-JobLogSubTab {
         if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
 
         $all = Get-Breaks
-        $kept = @($all | Where-Object { $_.id -ne $breakId })
+        $kept = @($all | Where-Object { "$($_.id)" -ne $breakId })
         Save-Breaks -Breaks $kept | Out-Null
         Refresh-BreaksList
         Refresh-WorkBudget
-    })
+        Write-Log "Break removed via context menu: $breakId"
+    }
+    $rmBreakBtn.Add_Click({ & $doRemoveBreak $script:breaksListView })
 	
     $script:breaksListView.Add_MouseClick({
         param($sender, $e)
@@ -10827,8 +11211,9 @@ function Setup-JobLogSubTab {
         }
     })	
 
-    $script:breaksListView.Add_DoubleClick({
-        $sel = $script:breaksListView.SelectedItems
+    $doEditBreak = {
+        param($Lv)
+        $sel = $Lv.SelectedItems
         if ($sel.Count -eq 0) { return }
         $break = $sel[0].Tag
         if ($null -eq $break) { return }
@@ -10854,16 +11239,26 @@ function Setup-JobLogSubTab {
         Save-Breaks -Breaks $updated | Out-Null
         Refresh-BreaksList
         Refresh-WorkBudget
-    })
+    }
+    $script:breaksListView.Add_DoubleClick({ & $doEditBreak $script:breaksListView })
+
+    Add-PmListViewContextMenu -ListView $script:breaksListView -Items @(
+        @{ Text = 'Edit Break';  Script = $doEditBreak },
+        @{ Text = 'Remove Break';Script = $doRemoveBreak },
+        @{ Text = '-' },
+        @{ Text = 'Copy Type';   Column = 1; Copy = $true },
+        @{ Text = 'Copy Notes';  Column = 4; Copy = $true }
+    )
 	
-    # Double-click job list — edit
-    $script:jobLogListView.Add_DoubleClick({
-        $sel = $script:jobLogListView.SelectedItems
+    # Double-click job list — edit (shared with the right-click menu)
+    $doEditJob = {
+        param($Lv)
+        $sel = $Lv.SelectedItems
         if ($sel.Count -eq 0) { return }
 
         $original = $sel[0].Tag
         if ($null -eq $original) {
-            Write-Log "JobLog double-click: null Tag, aborting."
+            Write-Log "JobLog edit: null Tag, aborting."
             return
         }
 
@@ -10898,7 +11293,7 @@ function Setup-JobLogSubTab {
                 }
             }
             if (-not $replaced) {
-                Write-Log "JobLog double-click: id '$origId' not found in Jobs.json; appending instead."
+                Write-Log "JobLog edit: id '$origId' not found in Jobs.json; appending instead."
                 $jobs = @($jobs) + $result.Job
             }
         }
@@ -10906,7 +11301,47 @@ function Setup-JobLogSubTab {
         Save-Jobs -Jobs $jobs | Out-Null
         Refresh-JobLogList
         Refresh-WorkBudget
+    }
+    $script:jobLogListView.Add_DoubleClick({
+        & $doEditJob $script:jobLogListView
     })
+
+    # Right-click menu: edit / delete / copy
+    $doDeleteJob = {
+        param($Lv)
+        $sel = $Lv.SelectedItems
+        if ($sel.Count -eq 0) { return }
+        $job = $sel[0].Tag
+        if ($null -eq $job) { return }
+        $jobId = "$($job.id)"
+        if ([string]::IsNullOrWhiteSpace($jobId)) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "This job has no id and cannot be deleted safely.",
+                "Delete Job", "OK", "Warning")
+            return
+        }
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Delete this job?`r`n`r`n$($job.kind) — $($job.machineId) — $($job.workOrderNo)`r`nThis cannot be undone.",
+            "Delete Job",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        $jobs = Get-Jobs
+        if ($null -eq $jobs) { $jobs = @() }
+        $kept = @($jobs | Where-Object { "$($_.id)" -ne $jobId })
+        Save-Jobs -Jobs $kept | Out-Null
+        Refresh-JobLogList
+        Refresh-WorkBudget
+        Write-Log "Job deleted via context menu: $jobId"
+    }
+    Add-PmListViewContextMenu -ListView $script:jobLogListView -Items @(
+        @{ Text = 'Edit Job';        Script = $doEditJob },
+        @{ Text = 'Delete Job';      Script = $doDeleteJob },
+        @{ Text = '-' },
+        @{ Text = 'Copy WO #';       Column = 6; Copy = $true },
+        @{ Text = 'Copy Description';Column = 8; Copy = $true },
+        @{ Text = 'Copy Machine';    Column = 1; Copy = $true }
+    )
 
     # Initial loads
 	
@@ -11623,6 +12058,17 @@ function Refresh-PmMachineTabs {
             Show-PmTaskTimerForm -Machine $machine -Task $task
         })
 
+        # Right-click: edit the task (same flow as double-click) or copy.
+        Add-PmListViewContextMenu -ListView $lv -Items @(
+            @{ Text = 'Edit Task'; Script = {
+                param($Lv)
+                Handle-PmItemDoubleClick -Sender $Lv -Event $null
+            } },
+            @{ Text = '-' },
+            @{ Text = 'Copy Item No.';  Column = 1; Copy = $true },
+            @{ Text = 'Copy Component'; Column = 2; Copy = $true }
+        )
+
         $tab.Controls.Add($lv)
         $script:pmMachineTabs.TabPages.Add($tab) | Out-Null
     }
@@ -12222,9 +12668,9 @@ CANCEL — Do not send yet.
     $root.Controls.Add($script:wsListView)
     $script:wsListView.BringToFront()
 
-    $script:wsListView.Add_DoubleClick({
-        param($sender, $e)
-        $sel = $sender.SelectedItems
+    $doEditRow = {
+        param($Lv)
+        $sel = $Lv.SelectedItems
         if ($sel.Count -eq 0) { return }
         $row = $sel[0].Tag
         if (-not $row) { return }
@@ -12245,7 +12691,35 @@ CANCEL — Do not send yet.
 
         Save-WeeklyWorksheet -Date $script:wsDatePicker.Value.Date -Worksheet $script:wsWorksheet | Out-Null
         Refresh-WeeklyWorksheetList
-    })
+    }
+    $script:wsListView.Add_DoubleClick({ & $doEditRow $script:wsListView })
+
+    $doClearRow = {
+        param($Lv)
+        $sel = $Lv.SelectedItems
+        if ($sel.Count -eq 0) { return }
+        $row = $sel[0].Tag
+        if (-not $row) { return }
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Clear the actual-time value for this row?`r`n(The auto value will be recomputed on the next sync.)",
+            "Clear Auto Value",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question)
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        $row.ActualTime     = $null
+        $row.AutoValue      = $null
+        $row.ManualOverride = $false
+        $row.NeedsAudit     = $false
+        Save-WeeklyWorksheet -Date $script:wsDatePicker.Value.Date -Worksheet $script:wsWorksheet | Out-Null
+        Refresh-WeeklyWorksheetList
+    }
+    Add-PmListViewContextMenu -ListView $script:wsListView -Items @(
+        @{ Text = 'Edit Actual Hours'; Script = $doEditRow },
+        @{ Text = 'Clear Auto Value';  Script = $doClearRow },
+        @{ Text = '-' },
+        @{ Text = 'Copy W/O #';      Column = 0; Copy = $true },
+        @{ Text = 'Copy Description';Column = 6; Copy = $true }
+    )
 
     # Initial load
     $script:wsWorksheet = Get-WeeklyWorksheet -Date $script:wsDatePicker.Value.Date
@@ -13427,6 +13901,17 @@ function Setup-HistorianSubTab {
         if ($sel.Count -eq 0) { return }
         Show-HistorianEventDetail -Event $sel[0].Tag
     })
+
+    Add-PmListViewContextMenu -ListView $script:histListView -Items @(
+        @{ Text = 'View Event Details'; Script = {
+            param($Lv)
+            if ($Lv.SelectedItems.Count -gt 0) { Show-HistorianEventDetail -Event $Lv.SelectedItems[0].Tag }
+        } },
+        @{ Text = '-' },
+        @{ Text = 'Copy Summary';  Column = 5; Copy = $true },
+        @{ Text = 'Copy Machine';  Column = 2; Copy = $true },
+        @{ Text = 'Copy Captured'; Column = 0; Copy = $true }
+    )
 
     # Initial load
     Refresh-HistorianMachineFilter
@@ -15775,6 +16260,28 @@ function Setup-SearchTab {
     $script:listViewCrossRef.BringToFront()
     $listContainer.Controls.Add($crossRefPanel, 0, 2)
 
+    # ---- Right-click context menus for the three result lists ----
+    Add-PmListViewContextMenu -ListView $script:listViewAvailability -Items @(
+        @{ Text = 'Copy Part (NSN)';   Column = 0; Copy = $true },
+        @{ Text = 'Copy Description';  Column = 1; Copy = $true },
+        @{ Text = 'Copy OEM 1';        Column = 5; Copy = $true }
+    )
+    Add-PmListViewContextMenu -ListView $script:listViewSameDayAvailability -Items @(
+        @{ Text = 'Copy Part (NSN)';   Column = 0; Copy = $true },
+        @{ Text = 'Copy Description';  Column = 1; Copy = $true },
+        @{ Text = 'Copy Site Name';    Column = 8; Copy = $true }
+    )
+    Add-PmListViewContextMenu -ListView $script:listViewCrossRef -Items @(
+        @{ Text = 'Copy STOCK NO.';    Column = 5; Copy = $true },
+        @{ Text = 'Copy PART NO.';     Column = 6; Copy = $true },
+        @{ Text = 'Copy Description';  Column = 3; Copy = $true },
+        @{ Text = '-' },
+        @{ Text = 'Open Figure (this row)'; Script = {
+            param($Lv)
+            if ($Lv.SelectedItems.Count -gt 0) { Open-PmFigureForCrossRefRow -Item $Lv.SelectedItems[0] }
+        } }
+    )
+
     # ---- Bottom buttons ----
     $script:openFiguresButton = New-Object System.Windows.Forms.Button
     $script:openFiguresButton.Text = "Open Figures"
@@ -17616,18 +18123,24 @@ function Show-MainForm {
     } -Style 'Primary'
     $partsBookPanel.Controls.Add($createPartsBookButton)
 
-    # ---- Excel parts books (open in the built-in spreadsheet viewer) ----
-    $excelFiles = Get-ExcelFiles
-    foreach ($file in $excelFiles) {
-        $button = New-Button $file.Name -Action {
-            $filePath = $this.Tag
-            Write-Log "Button clicked for file: $filePath"
-            if (Test-Path $filePath) {
-                Show-PmSpreadsheetViewer -Path $filePath
-            } else {
-                [System.Windows.Forms.MessageBox]::Show("File not found: $filePath", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    # ---- Parts book views (excel-less: rendered from the section CSVs) ----
+    # Every configured book with a CombinedSections folder gets a button —
+    # including books that never had a .xlsx workbook generated.  The view
+    # itself needs no Excel at all (the .xlsx is only an optional mirror).
+    foreach ($bookProp in $config.Books.PSObject.Properties) {
+        $bookName = $bookProp.Name
+        $bookDir  = Get-PmBookDirectory -BookName $bookName -VolumesToUrlCsvPath $bookProp.Value.VolumesToUrlCsvPath -PartsBooksDirectory $config.PartsBooksDirectory
+        if (-not (Test-Path (Join-Path $bookDir 'CombinedSections'))) { continue }
+        $button = New-Button $bookName -Action {
+            $tag = $this.Tag
+            Write-Log "Button clicked for book: $($tag.Name)"
+            try {
+                Show-PmBookTableViewer -BookName $tag.Name
+            } catch {
+                Write-Log "Book view failed for $($tag.Name): $($_.Exception.Message)"
+                [System.Windows.Forms.MessageBox]::Show("Could not open book view:`r`n$($_.Exception.Message)", "Parts Book", "OK", "Error")
             }
-        } -Tag $file.Path -Style 'Ghost'
+        } -Tag @{ Name = $bookName } -Style 'Ghost'
         $partsBookPanel.Controls.Add($button)
     }
 
@@ -17688,6 +18201,7 @@ function Show-MainForm {
     Initialize-ResponsiveLayout -Form $form
     # Apply the selected UI theme (Default / Dark / Postal).
     Apply-UiTheme -Root $form
+    if ($global:PM_HEADLESS) { return $form }   # test hook — builds the whole UI without showing it
     $form.ShowDialog()
 }
 
