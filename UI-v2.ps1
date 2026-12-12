@@ -2237,6 +2237,10 @@ function Get-PmBookSectionSheets {
     # CSV of a parts book — the exact data the .xlsx workbooks mirror.  This
     # is the "excel-less" source for the in-app book view: no Excel, no file
     # locks, and it reflects the same CSVs Update-PartsBooks refreshes.
+    #
+    # Returns sheets as NORMAL pipeline output (callers wrap with @(...)).
+    # Do NOT add a unary comma here — double-wrapping collapsed every
+    # multi-section book into one bogus "sheet" in the viewer.
     param(
         [Parameter(Mandatory)][string]$BookName,
         [string]$VolumesToUrlCsvPath = '',
@@ -2247,7 +2251,7 @@ function Get-PmBookSectionSheets {
                else { Get-PmBookDirectory -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath }
     $dir = Join-Path $bookDir 'CombinedSections'
     $sheets = New-Object System.Collections.ArrayList
-    if (-not (Test-Path $dir)) { return ,$sheets.ToArray() }
+    if (-not (Test-Path $dir)) { return $sheets.ToArray() }
 
     $files = @(Get-ChildItem -Path $dir -Filter 'Section *.csv' -File |
         Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
@@ -2257,22 +2261,32 @@ function Get-PmBookSectionSheets {
         $rows = New-Object System.Collections.Generic.List[object[]]
         try {
             $data = @(Import-Csv -Path $f.FullName)
-            if ($data.Count -gt 0) { $headers = [string[]]@($data[0].PSObject.Properties.Name) }
-            foreach ($row in $data) {
-                $vals = New-Object object[] $headers.Count
-                for ($c = 0; $c -lt $headers.Count; $c++) { $vals[$c] = "$($row.($headers[$c]))" }
-                $rows.Add($vals)
+            if ($data.Count -gt 0) {
+                $headers = [string[]]@($data[0].PSObject.Properties.Name)
+                # A header row that is entirely blank means the CSV is
+                # malformed (e.g. a `""` first line) — treat it as unparsable
+                # instead of rendering a "(blank)" column.
+                $named = @($headers | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                if ($named.Count -eq 0) { $headers = $null; $data = @() }
+            }
+            if ($null -ne $headers) {
+                foreach ($row in $data) {
+                    $vals = New-Object object[] $headers.Count
+                    for ($c = 0; $c -lt $headers.Count; $c++) { $vals[$c] = "$($row.($headers[$c]))" }
+                    $rows.Add($vals)
+                }
             }
         } catch {
             Write-Log "Get-PmBookSectionSheets: $($f.Name) read failed — $($_.Exception.Message)"
         }
         [void]$sheets.Add([pscustomobject]@{
             Name    = $f.BaseName
-            Headers = $(if ($headers) { $headers } else { @('A') })
+            Headers = $(if ($headers) { $headers } else { @('(malformed)') })
             Rows    = $rows
+            Empty   = ($rows.Count -eq 0)
         })
     }
-    return ,$sheets.ToArray()
+    return $sheets.ToArray()
 }
 
 function Show-PmBookTableViewer {
@@ -2302,9 +2316,12 @@ function Show-PmBookTableViewer {
 
     $sheets = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $BookDirectory)
     if ($sheets.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show(
-            "No section data found for:`r`n$BookName`r`n`r`nRun 'Update Parts Books' or 'Create Parts Book' first.",
-            "Parts Book", "OK", "Warning")
+        Write-Log "Show-PmBookTableViewer: no CombinedSections data for '$BookName' (bookDir=$bookDir)"
+        if (-not $global:PM_HEADLESS) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "No section data found for:`r`n$BookName`r`n`r`nBook folder:`r`n$bookDir`r`n`r`nRun 'Update Parts Books' or 'Create Parts Book' first.",
+                "Parts Book", "OK", "Warning")
+        }
         return
     }
 
@@ -2378,6 +2395,46 @@ function Show-PmBookTableViewer {
     $btnReload.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
     $toolbar.Controls.Add($btnReload)
 
+    # Repair path: re-convert the figure HTMLs to CSVs and re-merge the
+    # sections WITHOUT re-downloading anything.  Useful when a book was built
+    # while figure pages were unreachable/changed, leaving empty sections.
+    $btnRebuild = New-Button "Rebuild Book Data" {
+        try {
+            $hdir = Join-Path $bookDir 'HTML and CSV Files'
+            $converted = 0; $skipped = 0; $failed = 0
+            if (Test-Path $hdir) {
+                foreach ($fh in @(Get-ChildItem $hdir -Filter '*.html' -File)) {
+                    $csv = [System.IO.Path]::ChangeExtension($fh.FullName, '.csv')
+                    try {
+                        Convert-HtmlFigureToCsv -HtmlPath $fh.FullName -CsvPath $csv | Out-Null
+                        $converted++
+                    } catch {
+                        # Drawing-only pages (SVG, no parts table) legitimately
+                        # have nothing to convert.
+                        $failed++
+                    }
+                }
+            }
+            $prCsv = Get-ChildItem -Path $script:config.PartsRoomDirectory -Filter '*.csv' -File -ErrorAction SilentlyContinue |
+                     Select-Object -First 1 -ExpandProperty FullName
+            $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $prCsv -PartsBookName (Sanitize-BookFolderName $BookName)
+            $fresh = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $BookDirectory)
+            if ($fresh.Count -gt 0) {
+                $tabs.TabPages.Clear()
+                Add-PmSheetTabs -Tabs $tabs -Sheets $fresh -StatusLabel $status -GridDecorator $gridDecorator
+            }
+            Write-Log "Book rebuild: $BookName — figures converted=$converted failed=$failed, sections=$($fresh.Count)"
+            [System.Windows.Forms.MessageBox]::Show(
+                "Rebuilt from the downloaded HTML:`r`n`r`nFigures converted: $converted`r`nPages without a parts table: $failed`r`nSections: $($fresh.Count)",
+                "Rebuild Book", "OK", "Information")
+        } catch {
+            Write-Log "Book rebuild failed for $($BookName): $($_.Exception.Message)"
+            [System.Windows.Forms.MessageBox]::Show("Rebuild failed:`r`n$($_.Exception.Message)", "Rebuild Book", "OK", "Error")
+        }
+    } -Style 'Secondary' -Width 140 -Height 28 -TextAlign MiddleCenter
+    $btnRebuild.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
+    $toolbar.Controls.Add($btnRebuild)
+
     $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
     $toolbar.Controls.Add($btnClose)
 
@@ -2421,7 +2478,15 @@ function Show-PmBookTableViewer {
     }.GetNewClosure()
 
     Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status -GridDecorator $gridDecorator
-    $status.Text = "Sections rendered from CombinedSections CSVs — $($sheets.Count) section(s) — right-click a row for Copy / View Figure."
+    $hdir     = Join-Path $bookDir 'HTML and CSV Files'
+    $htmlN    = @(Get-ChildItem $hdir -Filter '*.html' -File -ErrorAction SilentlyContinue).Count
+    $figCsvN  = @(Get-ChildItem $hdir -Filter 'Figure *.csv' -File -ErrorAction SilentlyContinue).Count
+    $emptyN   = @($sheets | Where-Object { $_.Empty }).Count
+    $status.Text = "Sections: $($sheets.Count)  •  figures: $figCsvN csv / $htmlN html  •  empty sections: $emptyN  •  right-click a row for Copy / View Figure."
+    if ($emptyN -gt 0) {
+        $status.ForeColor = [System.Drawing.Color]::FromArgb(179,38,30)
+        $status.Text += "   (empty sections: use 'Rebuild Book Data')"
+    }
 
     $viewers = $script:pmBookViewers
     $form.Add_FormClosed({
@@ -2432,6 +2497,52 @@ function Show-PmBookTableViewer {
     Apply-UiTheme -Root $form
     if ($global:PM_HEADLESS) { return $form }
     $form.Show()
+}
+
+function Update-PmPartsBookButtons {
+    # Adds a button (to the Parts Books tab panel) for every configured book
+    # that has a CombinedSections folder and does not have a button yet.
+    # Called at startup, by the "Refresh Books" button, and right after the
+    # Parts Book Creator closes — so a newly created book appears without an
+    # app restart.  Returns the number of buttons added.
+    param($Panel)
+    if ($null -eq $Panel -or $Panel.IsDisposed) { return 0 }
+
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    if ($null -eq $cfg -or $null -eq $cfg.Books) { return 0 }
+
+    $existing = @{}
+    foreach ($c in $Panel.Controls) {
+        if ($c -is [System.Windows.Forms.Button] -and $c.Tag -is [hashtable] -and $c.Tag.ContainsKey('Name')) {
+            $existing["$($c.Tag.Name)"] = $true
+        }
+    }
+
+    $added = 0
+    foreach ($bookProp in $cfg.Books.PSObject.Properties) {
+        $bookName = $bookProp.Name
+        if ($existing.ContainsKey($bookName)) { continue }
+        $bookDir = Get-PmBookDirectory -BookName $bookName -VolumesToUrlCsvPath $bookProp.Value.VolumesToUrlCsvPath -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+        if (-not (Test-Path (Join-Path $bookDir 'CombinedSections'))) { continue }
+        $button = New-Button $bookName -Action {
+            $tag = $this.Tag
+            Write-Log "Button clicked for book: $($tag.Name)"
+            try {
+                Show-PmBookTableViewer -BookName $tag.Name
+            } catch {
+                Write-Log "Book view failed for $($tag.Name): $($_.Exception.Message)"
+                [System.Windows.Forms.MessageBox]::Show(
+                    "Could not open book view:`r`n$($_.Exception.Message)", "Parts Book", "OK", "Error")
+            }
+        } -Tag @{ Name = $bookName } -Style 'Ghost'
+        $Panel.Controls.Add($button)
+        $added++
+    }
+    if ($added -gt 0) {
+        Write-Log "Parts Books tab: added $added book button(s)."
+        try { Invoke-ResponsiveRefresh } catch { }
+    }
+    return $added
 }
 
 function Add-PmSheetTabs {
@@ -2492,6 +2603,7 @@ function Add-PmSheetTabs {
 
         $tab = New-Object System.Windows.Forms.TabPage
         $tab.Text = "$($sheet.Name)"
+        if ($sheet.PSObject.Properties['Empty'] -and $sheet.Empty) { $tab.Text += " — empty" }
         if ($truncated) { $tab.Text += " *" }
         $tab.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
         $tab.Controls.Add($grid)
@@ -3123,6 +3235,25 @@ function Convert-HtmlFigureToCsv {
         $m = [regex]::Match($htmlContent, $p)
         if ($m.Success) { $tableHtml = $m.Groups[1].Value; break }
     }
+    if ($null -eq $tableHtml) {
+        # Fallback for pages whose table attributes differ from the classic
+        # "<TABLE BORDER=1 ... COLS=5 ... bordercolor=808080>" form: pick the
+        # table whose rows carry the most cells (>=5 per row, counting both
+        # <td> and <th>), so differently-marked-up volumes still convert.
+        $bestCells = $null
+        $bestRows  = 0
+        foreach ($tm in [regex]::Matches($htmlContent, '(?is)<table\b[^>]*>(.*?)</table>')) {
+            $body = $tm.Groups[1].Value
+            $rowHits = [regex]::Matches($body, '(?is)<tr[^>]*>(.*?)</tr>')
+            $goodRows = 0
+            foreach ($rm in $rowHits) {
+                $cells = [regex]::Matches($rm.Groups[1].Value, '(?is)<(td|th)\b[^>]*>')
+                if ($cells.Count -ge 5) { $goodRows++ }
+            }
+            if ($goodRows -gt $bestRows) { $bestRows = $goodRows; $bestCells = $body }
+        }
+        if ($null -ne $bestCells -and $bestRows -ge 1) { $tableHtml = $bestCells }
+    }
     if ($null -eq $tableHtml) { throw "Data table not found in $HtmlPath" }
 
     $rowMatches = [regex]::Matches($tableHtml, '(?is)<tr[^>]*>(.*?)</tr>')
@@ -3135,7 +3266,8 @@ function Convert-HtmlFigureToCsv {
     # Skip rows 0 and 1 (two header rows), same as the old script.
     for ($r = 2; $r -lt $rowMatches.Count; $r++) {
         $rowHtml     = $rowMatches[$r].Groups[1].Value
-        $cellMatches = [regex]::Matches($rowHtml, '(?is)<td[^>]*>(.*?)</td>')
+        # Cells may be <td> or <th> depending on the page's markup.
+        $cellMatches = [regex]::Matches($rowHtml, '(?is)<(?:td|th)\b[^>]*>(.*?)</(?:td|th)>')
         if ($cellMatches.Count -eq 0) { continue }
 
         $cleanCells = @()
@@ -3829,7 +3961,10 @@ function Merge-PartsBookSections {
     $bookCol  = $null
     if ($SiteCsvPath -and (Test-Path $SiteCsvPath)) {
         $loadStart = Get-Date
-        $siteData = Import-Csv -Path $SiteCsvPath
+        # @() keeps a ONE-row site CSV an array (Import-Csv returns a bare
+        # object for a single row, and .Count would then be $null → no index
+        # built → everything falls through to "Not Stocked Locally").
+        $siteData = @(Import-Csv -Path $SiteCsvPath)
         if ($siteData.Count -gt 0) {
             if (-not $siteData[0].PSObject.Properties['Changed Part (NSN)']) {
                 $siteData | ForEach-Object { $_ | Add-Member -NotePropertyName 'Changed Part (NSN)' -NotePropertyValue '' -Force }
@@ -4372,6 +4507,8 @@ function Show-PartsBookCreatorDialog {
         $partsRoomCsv = Get-ChildItem -Path $script:config.PartsRoomDirectory -Filter "*.csv" -File -ErrorAction SilentlyContinue |
                         Select-Object -First 1 -ExpandProperty FullName
 
+        $failures = @()
+        $lastExcelPath = $null
         try {
             $idx = 0
             foreach ($item in $selected) {
@@ -4387,51 +4524,85 @@ function Show-PartsBookCreatorDialog {
                     -Percent ([double]($idx-1) / $selected.Count * 100) `
                     -Book $bookName
 
-                # Try the automatic tree fetch first; fall back to the
-                # browser + paste flow only if that fails.
-                $html = $null
+                # ---- 1. handbook tree (auto-fetch, manual paste fallback) ----
                 try {
-                    $html = Get-PartsBookTreeFromWeb -MsBookNo "$($row.'MS Book No')" -Volume "$($row.Volume)"
-                    Write-Log "Parts Book Creator: auto-fetched tree for $bookName"
+                    $html = $null
+                    try {
+                        $html = Get-PartsBookTreeFromWeb -MsBookNo "$($row.'MS Book No')" -Volume "$($row.Volume)"
+                        Write-Log "Parts Book Creator: auto-fetched tree for $bookName"
+                    } catch {
+                        Write-Log "Parts Book Creator: tree auto-fetch failed for $bookName — $($_.Exception.Message); falling back to manual paste"
+                        $url = "https://www1.mtsc.usps.gov/apps/phbk/index.php?msbookno=$($row.'MS Book No')&volno=$($row.Volume)"
+                        Start-Process $url
+                        $html = Get-PartsBookTreeHtml -BookName $bookName
+                    }
+                    if ([string]::IsNullOrWhiteSpace($html)) {
+                        Write-Log "Parts Book Creator: skipped $bookName (no HTML pasted)"
+                        continue
+                    }
+                    try {
+                        $tree = ConvertFrom-PartsBookTree -HtmlContent $html -Row $row -DirectoryPath $bookDir
+                    } catch {
+                        Write-Log "Parts Book Creator: DOM parse failed for $bookName, trying fallback: $($_.Exception.Message)"
+                        $tree = ConvertFrom-PartsBookTreeFallback -HtmlContent $html -Row $row -DirectoryPath $bookDir
+                    }
                 } catch {
-                    Write-Log "Parts Book Creator: tree auto-fetch failed for $bookName — $($_.Exception.Message); falling back to manual paste"
-                    $url = "https://www1.mtsc.usps.gov/apps/phbk/index.php?msbookno=$($row.'MS Book No')&volno=$($row.Volume)"
-                    Start-Process $url
-                    $html = Get-PartsBookTreeHtml -BookName $bookName
-                }
-                if ([string]::IsNullOrWhiteSpace($html)) {
-                    Write-Log "Parts Book Creator: skipped $bookName (no HTML pasted)"
+                    $failures += "$bookName — tree: $($_.Exception.Message)"
+                    Write-Log "Parts Book Creator: $bookName tree failed — $($_.Exception.Message)"
                     continue
                 }
 
-                try {
-                    $tree = ConvertFrom-PartsBookTree -HtmlContent $html -Row $row -DirectoryPath $bookDir
-                } catch {
-                    Write-Log "Parts Book Creator: DOM parse failed for $bookName, trying fallback: $($_.Exception.Message)"
-                    $tree = ConvertFrom-PartsBookTreeFallback -HtmlContent $html -Row $row -DirectoryPath $bookDir
-                }
-
+                # Register the book as soon as the tree is known, so it shows
+                # up on the Parts Books tab even if a later step fails (the
+                # view renders straight from the CSVs).
                 $newBooks[(Get-BookKey $bookName)] = @{
                     VolumesToUrlCsvPath = $tree.VolumesToUrlPath
                     SectionNamesCsvPath = $tree.SectionNamesPath
                 }
 
-                $figData = Import-Csv -Path $tree.VolumesToUrlPath
-                Export-PartsBookFigures -VolumesToUrlData $figData -DirectoryPath $bookDir -BookName $bookName -ProgressHandle $progress | Out-Null
-
-                $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $partsRoomCsv -PartsBookName $safeName -ProgressHandle $progress
-
-                $excelPath = New-PartsBookExcel -SourceDir $bookDir -CombinedCsvDir $combined -BookName $bookName -ProgressHandle $progress
-                $lastExcelPath = $excelPath
-
-                $sectionMap = @{}
-                foreach ($line in (Get-Content -Path $tree.SectionNamesPath)) {
-                    if ($line -match '^(Section \d+) (.+)$') { $sectionMap[$matches[1]] = $line }
+                # ---- 2. figures (per-figure failures are logged inside) ----
+                try {
+                    $figData = @(Import-Csv -Path $tree.VolumesToUrlPath)
+                    Export-PartsBookFigures -VolumesToUrlData $figData -DirectoryPath $bookDir -BookName $bookName -ProgressHandle $progress | Out-Null
+                } catch {
+                    $failures += "$bookName — figures: $($_.Exception.Message)"
+                    Write-Log "Parts Book Creator: $bookName figure export failed — $($_.Exception.Message)"
                 }
-                Rename-PartsBookWorksheets -ExcelFilePath $excelPath -SectionNameMap $sectionMap
+
+                # ---- 3. merge sections ----
+                $combined = $null
+                try {
+                    $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $partsRoomCsv -PartsBookName $safeName -ProgressHandle $progress
+                } catch {
+                    $failures += "$bookName — merge: $($_.Exception.Message)"
+                    Write-Log "Parts Book Creator: $bookName merge failed — $($_.Exception.Message)"
+                }
+
+                # ---- 4. workbook + sheet names (OPTIONAL: the in-app view
+                #         reads the CSVs, so an Excel/COM failure no longer
+                #         aborts the book) ----
+                if ($combined) {
+                    try {
+                        $excelPath = New-PartsBookExcel -SourceDir $bookDir -CombinedCsvDir $combined -BookName $bookName -ProgressHandle $progress
+                        $lastExcelPath = $excelPath
+                        try {
+                            $sectionMap = @{}
+                            foreach ($line in (Get-Content -Path $tree.SectionNamesPath)) {
+                                if ($line -match '^(Section \d+) (.+)$') { $sectionMap[$matches[1]] = $line }
+                            }
+                            Rename-PartsBookWorksheets -ExcelFilePath $excelPath -SectionNameMap $sectionMap
+                        } catch {
+                            Write-Log "Parts Book Creator: $bookName worksheet rename skipped — $($_.Exception.Message)"
+                        }
+                    } catch {
+                        Write-Log "Parts Book Creator: $bookName workbook skipped (CSV view still available) — $($_.Exception.Message)"
+                        $failures += "$bookName — workbook skipped: $($_.Exception.Message)"
+                    }
+                }
             }
 
             Save-ConfigBooks -NewBooks $newBooks
+            Write-Log "Parts Book Creator: registered $($newBooks.Count) book(s) in config."
 
             if ($partsRoomCsv) {
                 $siteName = [System.IO.Path]::GetFileNameWithoutExtension($partsRoomCsv)
@@ -4441,11 +4612,12 @@ function Show-PartsBookCreatorDialog {
             }
 
             $progress.Form.Close()
-            [System.Windows.Forms.MessageBox]::Show(
-                "Created $($newBooks.Count) book(s).", "Parts Book Creator", "OK", "Information")
-            if ($lastExcelPath -and (Test-Path $lastExcelPath)) {
-                try { Show-PmSpreadsheetViewer -Path $lastExcelPath } catch { }
+            $summary = "Created $($newBooks.Count) book(s) and added them to the Parts Books tab."
+            if ($failures.Count -gt 0) {
+                $summary += "`r`n`r`nIssues ($($failures.Count)):`r`n" + (($failures | Select-Object -First 8) -join "`r`n")
+                if ($failures.Count -gt 8) { $summary += "`r`n... ($($failures.Count - 8) more in UI.log)" }
             }
+            [System.Windows.Forms.MessageBox]::Show($summary, "Parts Book Creator", "OK", "Information")
         } catch {
             $progress.Form.Close()
             Write-Log "Parts Book Creator: fatal: $($_.Exception.Message)"
@@ -18119,30 +18291,28 @@ function Show-MainForm {
     # ---- Create Parts Book ----
     $createPartsBookButton = New-Button "Create Parts Book" {
         Show-PartsBookCreatorDialog
+        # A newly created book must appear on this tab without a restart.
+        Update-PmPartsBookButtons -Panel $partsBookPanel | Out-Null
         $form.Refresh()
     } -Style 'Primary'
     $partsBookPanel.Controls.Add($createPartsBookButton)
+
+    # ---- Refresh Books (re-reads config; picks up newly created books) ----
+    $refreshBooksButton = New-Button "Refresh Books" {
+        $n = Update-PmPartsBookButtons -Panel $partsBookPanel
+        if ($n -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "No new books found.`r`n`r`nBooks appear here once they are registered in Config.json and their CombinedSections folder exists.",
+                "Parts Books", "OK", "Information")
+        }
+    } -Style 'Secondary'
+    $partsBookPanel.Controls.Add($refreshBooksButton)
 
     # ---- Parts book views (excel-less: rendered from the section CSVs) ----
     # Every configured book with a CombinedSections folder gets a button —
     # including books that never had a .xlsx workbook generated.  The view
     # itself needs no Excel at all (the .xlsx is only an optional mirror).
-    foreach ($bookProp in $config.Books.PSObject.Properties) {
-        $bookName = $bookProp.Name
-        $bookDir  = Get-PmBookDirectory -BookName $bookName -VolumesToUrlCsvPath $bookProp.Value.VolumesToUrlCsvPath -PartsBooksDirectory $config.PartsBooksDirectory
-        if (-not (Test-Path (Join-Path $bookDir 'CombinedSections'))) { continue }
-        $button = New-Button $bookName -Action {
-            $tag = $this.Tag
-            Write-Log "Button clicked for book: $($tag.Name)"
-            try {
-                Show-PmBookTableViewer -BookName $tag.Name
-            } catch {
-                Write-Log "Book view failed for $($tag.Name): $($_.Exception.Message)"
-                [System.Windows.Forms.MessageBox]::Show("Could not open book view:`r`n$($_.Exception.Message)", "Parts Book", "OK", "Error")
-            }
-        } -Tag @{ Name = $bookName } -Style 'Ghost'
-        $partsBookPanel.Controls.Add($button)
-    }
+    Update-PmPartsBookButtons -Panel $partsBookPanel | Out-Null
 
     # ---- Actions Tab ----
     $actionsTab = New-Object System.Windows.Forms.TabPage
