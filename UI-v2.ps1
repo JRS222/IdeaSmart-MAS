@@ -2036,6 +2036,74 @@ tr.pm-highlight-row, tr.pm-highlight-row td {
     return ($RawHtml + "`r`n" + $inject)
 }
 
+function Find-PmBookFigureHtml {
+    # Resolves "Figure 3-1" / "See Figure 3-5" / "Figure 3-1.csv" to the
+    # figure's HTML file inside a book folder.  Returns $null when the
+    # reference is not a figure or the file is absent.
+    param([string]$BookDir, [string]$FigureRef)
+
+    if ([string]::IsNullOrWhiteSpace($BookDir) -or [string]::IsNullOrWhiteSpace($FigureRef)) { return $null }
+    $m = [regex]::Match("$FigureRef", '(?i)figure\s*(\d+)\s*-\s*(\d+)')
+    if (-not $m.Success) { return $null }
+    $figName = "Figure $($m.Groups[1].Value)-$($m.Groups[2].Value)"
+    $dir = Join-Path $BookDir 'HTML and CSV Files'
+    $path = Join-Path $dir "$figName.html"
+    if (Test-Path $path) { return $path }
+    # Case/spacing tolerant fallback (BaseName comparison is case-insensitive).
+    if (Test-Path $dir) {
+        foreach ($f in @(Get-ChildItem -Path $dir -Filter '*.html' -File -ErrorAction SilentlyContinue)) {
+            if ($f.BaseName -eq $figName) { return $f.FullName }
+        }
+    }
+    return $null
+}
+
+function Open-PmBookFigure {
+    # Opens one parts-book figure in the in-app viewer.  When -No is supplied
+    # (the row's item number) that row is highlighted in the drawing.
+    # Returns the viewer form (useful for tests), or $null on failure.
+    param(
+        [string]$BookName = '',
+        [string]$BookDir = '',
+        [string]$FigureRef = '',
+        [string]$No = ''
+    )
+
+    $htmlPath = Find-PmBookFigureHtml -BookDir $BookDir -FigureRef $FigureRef
+    if (-not $htmlPath) {
+        Write-Log "Open-PmBookFigure: no HTML for ref '$FigureRef' in '$BookDir'"
+        if (-not $global:PM_HEADLESS) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Figure not found for '$FigureRef' in:`r`n$BookDir",
+                "Parts Book", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        }
+        return $null
+    }
+
+    try {
+        $figLabel = [System.IO.Path]::GetFileNameWithoutExtension($htmlPath)
+        if (-not [string]::IsNullOrWhiteSpace($No)) {
+            $raw     = [System.IO.File]::ReadAllText($htmlPath)
+            $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items @($No)
+            $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
+            if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
+            $safeFig = ($figLabel -replace '[^\w\-]', '_')
+            $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
+            [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            return (Show-PmHtmlViewer -Title "Figure $figLabel — $BookName" -Path $tmpPath)
+        }
+        return (Show-PmHtmlViewer -Title "Figure $figLabel — $BookName" -Path $htmlPath)
+    } catch {
+        Write-Log "Open-PmBookFigure failed: $($_.Exception.GetType().Name): $($_.Exception.Message)"
+        if (-not $global:PM_HEADLESS) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Failed to open figure:`r`n$($_.Exception.Message)",
+                "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        }
+        return $null
+    }
+}
+
 function Open-PmFigureForCrossRefRow {
     # Opens the drawing for ONE cross-reference result row (handbook +
     # REF. figure) in the in-app viewer with that row's "NO." highlighted.
@@ -2052,30 +2120,7 @@ function Open-PmFigureForCrossRefRow {
     $bookProp = if ($cfg -and $cfg.Books) { $cfg.Books.PSObject.Properties[$handbook] } else { $null }
     $volumesCsvPath = if ($bookProp) { $bookProp.Value.VolumesToUrlCsvPath } else { '' }
     $bookDir = Get-PmBookDirectory -BookName $handbook -VolumesToUrlCsvPath $volumesCsvPath -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
-    $htmlFilePath = Join-Path $bookDir "HTML and CSV Files\$ref.html"
-
-    if (-not (Test-Path $htmlFilePath)) {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Figure file not found:`r`n$htmlFilePath",
-            "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-        return
-    }
-
-    try {
-        $raw     = [System.IO.File]::ReadAllText($htmlFilePath)
-        $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items @($no)
-        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
-        if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
-        $safeFig = ($ref -replace '[^\w\-]', '_')
-        $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
-        [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
-        Show-PmHtmlViewer -Title "Figure $ref — $handbook" -Path $tmpPath
-    } catch {
-        Write-Log "Open-PmFigureForCrossRefRow failed: $($_.Exception.Message)"
-        [System.Windows.Forms.MessageBox]::Show(
-            "Failed to open figure:`r`n$($_.Exception.Message)",
-            "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-    }
+    Open-PmBookFigure -BookName $handbook -BookDir $bookDir -FigureRef $ref -No $no | Out-Null
 }
 
 function Show-PmHtmlViewer {
@@ -2287,7 +2332,7 @@ function Show-PmSpreadsheetViewer {
             $updated = if ($ext -eq '.xlsx') { @([PmXlsxReader]::ReadWorkbook($Path)) } else { @([PmCsvReader]::ReadFile($Path)) }
             if ($updated.Count -gt 0) {
                 $tabs.TabPages.Clear()
-                Add-PmSheetTabs -Tabs $tabs -Sheets $updated -StatusLabel $status -GridDecorator { param($g, $n) Add-PmGridCopyMenu -Grid $g }
+                Add-PmSheetTabs -Tabs $tabs -Sheets $updated -StatusLabel $status -GridDecorator $spreadDecorator
             }
         } catch {
             [System.Windows.Forms.MessageBox]::Show("Reload failed: $($_.Exception.Message)", "Spreadsheet Viewer", "OK", "Error")
@@ -2299,8 +2344,83 @@ function Show-PmSpreadsheetViewer {
     $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
     $toolbar.Controls.Add($btnClose)
 
-    Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status -GridDecorator { param($g, $n) Add-PmGridCopyMenu -Grid $g }
-    $status.Text = "Read-only view — $([System.IO.Path]::GetFullPath($Path)) — use Open in Excel to edit."
+    # ---- search / filter box -------------------------------------------
+    $lblFind = New-Object System.Windows.Forms.Label
+    $lblFind.Text = "Find:"
+    $lblFind.AutoSize = $true
+    $lblFind.Margin = New-Object System.Windows.Forms.Padding(10, 8, 2, 0)
+    $lblFind.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
+    $toolbar.Controls.Add($lblFind)
+
+    $txtFind = New-Object System.Windows.Forms.TextBox
+    $txtFind.Width = 220
+    $txtFind.Margin = New-Object System.Windows.Forms.Padding(0, 3, 6, 0)
+    $toolbar.Controls.Add($txtFind)
+
+    $btnFindClear = New-Button "Clear" {
+        $txtFind.Text = ''
+    } -Style 'Ghost' -Width 60 -Height 28 -TextAlign MiddleCenter
+    $btnFindClear.Margin = New-Object System.Windows.Forms.Padding(0, 0, 6, 0)
+    $toolbar.Controls.Add($btnFindClear)
+
+    # One decorator for both the initial load and Reload: copy menu, figure
+    # links in book columns, double-click/double-right-click to pick figures.
+    $spreadDecorator = {
+        param($Grid, $SheetName)
+        Add-PmGridCopyMenu -Grid $Grid -ExtraBuilder {
+            param($Menu)
+            $sep = New-Object System.Windows.Forms.ToolStripSeparator
+            [void]$Menu.Items.Add($sep)
+            $miOpenFig = New-Object System.Windows.Forms.ToolStripMenuItem("Open Figure(s) in This Cell…")
+            [void]$Menu.Items.Add($miOpenFig)
+            $miOpenFig.Add_Click({
+                try {
+                    if ($Grid.SelectedCells.Count -eq 0) { return }
+                    $cell = $Grid.SelectedCells[0]
+                    $colHeader = "$($Grid.Columns[$cell.ColumnIndex].HeaderText)"
+                    Open-PmPartsRoomFigures -CellText "$($cell.Value)" -BookName $colHeader
+                } catch {
+                    Write-Log "Parts Room figure open failed: $($_.Exception.Message)"
+                }
+            }.GetNewClosure())
+        }.GetNewClosure()
+
+        # Figure-bearing cells are styled as links.
+        $Grid.Add_CellFormatting({
+            param($s, $e)
+            try {
+                if ($e.RowIndex -lt 0 -or $e.ColumnIndex -lt 0) { return }
+                if (Test-PmFigureCellText "$($e.Value)") {
+                    $e.CellStyle.ForeColor = [System.Drawing.Color]::FromArgb(0, 102, 204)
+                    $e.CellStyle.Font = New-Object System.Drawing.Font($s.Font.FontFamily, $s.Font.Size, [System.Drawing.FontStyle]::Underline)
+                }
+            } catch { }
+        }.GetNewClosure())
+
+        # Double-click a figure cell to choose which drawings to open.
+        $Grid.Add_CellDoubleClick({
+            param($s, $e)
+            try {
+                if ($e.RowIndex -lt 0 -or $e.ColumnIndex -lt 0) { return }
+                $v = "$($s.Rows[$e.RowIndex].Cells[$e.ColumnIndex].Value)"
+                if (-not (Test-PmFigureCellText $v)) { return }
+                $colHeader = "$($s.Columns[$e.ColumnIndex].HeaderText)"
+                Open-PmPartsRoomFigures -CellText $v -BookName $colHeader
+            } catch {
+                Write-Log "Parts Room figure open failed: $($_.Exception.Message)"
+            }
+        }.GetNewClosure())
+    }.GetNewClosure()
+
+    $txtFind.Add_TextChanged({
+        try { Set-PmGridFilter -TabControl $tabs -Text "$($txtFind.Text)" -StatusLabel $status } catch { }
+    }.GetNewClosure())
+    $tabs.Add_SelectedIndexChanged({
+        try { Set-PmGridFilter -TabControl $tabs -Text "$($txtFind.Text)" -StatusLabel $status } catch { }
+    }.GetNewClosure())
+
+    Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status -GridDecorator $spreadDecorator
+    $status.Text = "Read-only view — $([System.IO.Path]::GetFullPath($Path)) — use Open in Excel to edit. Double-click a figure cell to open drawings."
 
     $viewers = $script:pmSpreadViewers
     $form.Add_FormClosed({
@@ -2553,7 +2673,36 @@ function Show-PmBookTableViewer {
     $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
     $toolbar.Controls.Add($btnClose)
 
-    # ---- per-grid context menu: copy + "View Figure" from the REF. column --
+    # ---- search / filter box -------------------------------------------
+    $lblFind = New-Object System.Windows.Forms.Label
+    $lblFind.Text = "Find:"
+    $lblFind.AutoSize = $true
+    $lblFind.Margin = New-Object System.Windows.Forms.Padding(10, 8, 2, 0)
+    $lblFind.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
+    $toolbar.Controls.Add($lblFind)
+
+    $txtFind = New-Object System.Windows.Forms.TextBox
+    $txtFind.Width = 220
+    $txtFind.Margin = New-Object System.Windows.Forms.Padding(0, 3, 6, 0)
+    $toolbar.Controls.Add($txtFind)
+
+    $btnFindClear = New-Button "Clear" {
+        $txtFind.Text = ''
+    } -Style 'Ghost' -Width 60 -Height 28 -TextAlign MiddleCenter
+    $btnFindClear.Margin = New-Object System.Windows.Forms.Padding(0, 0, 6, 0)
+    $toolbar.Controls.Add($btnFindClear)
+
+    $txtFind.Add_TextChanged({
+        try { Set-PmGridFilter -TabControl $tabs -Text "$($txtFind.Text)" -StatusLabel $status } catch { }
+    }.GetNewClosure())
+    $tabs.Add_SelectedIndexChanged({
+        try { Set-PmGridFilter -TabControl $tabs -Text "$($txtFind.Text)" -StatusLabel $status } catch { }
+    }.GetNewClosure())
+
+    # ---- per-grid behavior: copy menu, clickable REF. links, View Figure --
+    # The REF. column is rendered as a link (never shows the .csv suffix);
+    # clicking it opens the figure HTML — for the row's own figure with that
+    # row highlighted, and for "See Figure x-y" rows the referenced figure.
     $gridDecorator = {
         param($Grid, $SheetName)
         Add-PmGridCopyMenu -Grid $Grid -ExtraBuilder {
@@ -2570,26 +2719,60 @@ function Show-PmBookTableViewer {
                         if ("$($Grid.Columns[$c].HeaderText)" -match '^REF\.?') { $refCol = $c; break }
                     }
                     if ($refCol -lt 0) {
-                        [System.Windows.Forms.MessageBox]::Show("This sheet has no REF. column.", "Parts Book", "OK", "Information")
+                        if (-not $global:PM_HEADLESS) { [System.Windows.Forms.MessageBox]::Show("This sheet has no REF. column.", "Parts Book", "OK", "Information") }
                         return
                     }
-                    $v = "$($Grid.Rows[$Grid.SelectedCells[0].RowIndex].Cells[$refCol].Value)"
-                    if ($v -notmatch 'Figure\s+\d+-\d+') {
-                        [System.Windows.Forms.MessageBox]::Show("This row has no figure reference.", "Parts Book", "OK", "Information")
+                    $rowIdx = $Grid.SelectedCells[0].RowIndex
+                    $v = "$($Grid.Rows[$rowIdx].Cells[$refCol].Value)"
+                    if ($v -notmatch '(?i)figure\s*\d+\s*-\s*\d+') {
+                        if (-not $global:PM_HEADLESS) { [System.Windows.Forms.MessageBox]::Show("This row has no figure reference.", "Parts Book", "OK", "Information") }
                         return
                     }
-                    $fig = ($v -replace '\.(csv|html)$', '').Trim()
-                    $htmlPath = Join-Path $bookDir "HTML and CSV Files\$fig.html"
-                    if (-not (Test-Path $htmlPath)) {
-                        [System.Windows.Forms.MessageBox]::Show("Figure file not found:`r`n$htmlPath", "Parts Book", "OK", "Warning")
-                        return
+                    $no = ''
+                    for ($c = 0; $c -lt $Grid.Columns.Count; $c++) {
+                        if ("$($Grid.Columns[$c].HeaderText)" -match '^NO\.?$') { $no = "$($Grid.Rows[$rowIdx].Cells[$c].Value)"; break }
                     }
-                    Show-PmHtmlViewer -Title "Figure $fig — $BookName" -Path $htmlPath
+                    if ($v -match '(?i)^\s*see\s') { $no = '' }   # pointer row: referenced figure, no highlight
+                    Open-PmBookFigure -BookName $BookName -BookDir $bookDir -FigureRef $v -No $no | Out-Null
                 } catch {
                     Write-Log "Parts Book figure view failed: $($_.Exception.Message)"
                 }
             }.GetNewClosure())
         }.GetNewClosure()
+
+        # REF. cells render as links (strip the .csv suffix for display only).
+        $Grid.Add_CellFormatting({
+            param($s, $e)
+            try {
+                if ($e.RowIndex -lt 0 -or $e.ColumnIndex -lt 0) { return }
+                if ("$($s.Columns[$e.ColumnIndex].HeaderText)" -notmatch '^REF\.?$') { return }
+                $v = "$($e.Value)"
+                if ($v -match '(?i)figure\s*\d+\s*-\s*\d+') {
+                    $e.Value = ($v -replace '\.csv$', '')
+                    $e.CellStyle.ForeColor = [System.Drawing.Color]::FromArgb(0, 102, 204)
+                    $e.CellStyle.Font = New-Object System.Drawing.Font($s.Font.FontFamily, $s.Font.Size, [System.Drawing.FontStyle]::Underline)
+                }
+            } catch { }
+        }.GetNewClosure())
+
+        # Clicking a REF. cell opens the figure.
+        $Grid.Add_CellClick({
+            param($s, $e)
+            try {
+                if ($e.RowIndex -lt 0 -or $e.ColumnIndex -lt 0) { return }
+                if ("$($s.Columns[$e.ColumnIndex].HeaderText)" -notmatch '^REF\.?$') { return }
+                $ref = "$($s.Rows[$e.RowIndex].Cells[$e.ColumnIndex].Value)"
+                if ($ref -notmatch '(?i)figure\s*\d+\s*-\s*\d+') { return }
+                $no = ''
+                for ($c = 0; $c -lt $s.Columns.Count; $c++) {
+                    if ("$($s.Columns[$c].HeaderText)" -match '^NO\.?$') { $no = "$($s.Rows[$e.RowIndex].Cells[$c].Value)"; break }
+                }
+                if ($ref -match '(?i)^\s*see\s') { $no = '' }
+                Open-PmBookFigure -BookName $BookName -BookDir $bookDir -FigureRef $ref -No $no | Out-Null
+            } catch {
+                Write-Log "Parts Book REF link failed: $($_.Exception.Message)"
+            }
+        }.GetNewClosure())
     }.GetNewClosure()
 
     Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status -GridDecorator $gridDecorator
@@ -2597,7 +2780,7 @@ function Show-PmBookTableViewer {
     $htmlN    = @(Get-ChildItem $hdir -Filter '*.html' -File -ErrorAction SilentlyContinue).Count
     $figCsvN  = @(Get-ChildItem $hdir -Filter 'Figure *.csv' -File -ErrorAction SilentlyContinue).Count
     $emptyN   = @($sheets | Where-Object { $_.Empty }).Count
-    $status.Text = "Sections: $($sheets.Count)  •  figures: $figCsvN csv / $htmlN html  •  empty sections: $emptyN  •  right-click a row for Copy / View Figure."
+    $status.Text = "Sections: $($sheets.Count)  •  figures: $figCsvN csv / $htmlN html  •  empty sections: $emptyN  •  click a REF. to open the drawing; right-click for Copy / View Figure."
     if ($emptyN -gt 0) {
         $status.ForeColor = [System.Drawing.Color]::FromArgb(179,38,30)
         $status.Text += "   (empty sections: use 'Rebuild Book Data')"
@@ -2710,7 +2893,10 @@ function Add-PmSheetTabs {
 
         $grid = New-Object System.Windows.Forms.DataGridView
         $grid.Dock = 'Fill'
-        $grid.DataSource = $dt
+        # Bind a DataView (not the DataTable) so the viewer search can set a
+        # RowFilter without rebuilding the grid.
+        $view = New-Object System.Data.DataView($dt)
+        $grid.DataSource = $view
         $grid.ReadOnly = $true
         $grid.AllowUserToAddRows = $false
         $grid.AllowUserToDeleteRows = $false
@@ -2789,6 +2975,270 @@ function Add-PmGridCopyMenu {
     [void]$menu.Items.Add($miSelectAll)
     if ($null -ne $ExtraBuilder) { & $ExtraBuilder $menu }
     $Grid.ContextMenuStrip = $menu
+}
+
+function Test-PmFigureCellText {
+    # True when a cell looks like a figure reference list.  Handles
+    #   "Figure 3-1", "See Figure 3-5", "Figure 2-3 | Figure 3-1",
+    #   and the bare-pair legacy form "Figure 2-11|2-8" or "2-16|2-19".
+    param([string]$Text)
+    $t = "$Text".Trim()
+    if (-not $t) { return $false }
+    if ($t -match '(?i)figure\s*\d+\s*-\s*\d+') { return $true }
+    if ($t -match '^\s*\d+\s*-\s*\d+\s*(\s*[|,;]\s*\d+\s*-\s*\d+\s*)*$') { return $true }
+    return $false
+}
+
+function Set-PmGridFilter {
+    # Applies a LIKE filter across every column of the ACTIVE tab's grid.
+    # Tokens are ANDed; each token matches ANY column (case-insensitive,
+    # courtesy of DataView LIKE).  Clearing the text restores all rows.
+    param($TabControl, [string]$Text, $StatusLabel = $null)
+
+    if ($null -eq $TabControl -or $TabControl.TabPages.Count -eq 0) { return }
+    $page = $TabControl.SelectedTab
+    # Before the control is shown, SelectedTab can be null — fall back to the
+    # first page so filtering also works for programmatic use.
+    if ($null -eq $page) { $page = $TabControl.TabPages[0] }
+    if ($null -eq $page) { return }
+    $grid = $page.Controls | Where-Object { $_ -is [System.Windows.Forms.DataGridView] } | Select-Object -First 1
+    if ($null -eq $grid) { return }
+
+    $view = $grid.DataSource
+    if (-not ($view -is [System.Data.DataView])) {
+        if ($view -is [System.Data.DataTable]) {
+            $view = New-Object System.Data.DataView($view)
+            $grid.DataSource = $view
+        } else { return }
+    }
+
+    $text = "$Text".Trim()
+    try {
+        if ([string]::IsNullOrWhiteSpace($text)) {
+            $view.RowFilter = ''
+        } else {
+            $clauses = @()
+            foreach ($tok in @($text -split '\s+' | Where-Object { $_ })) {
+                $safe = $tok -replace "'", "''"
+                $parts = @()
+                foreach ($col in $view.Table.Columns) {
+                    $cn = ("$($col.ColumnName)" -replace '\[', '[[]' -replace '\]', '[]]')
+                    $parts += "[$cn] LIKE '%$safe%'"
+                }
+                if ($parts.Count -gt 0) { $clauses += '(' + ($parts -join ' OR ') + ')' }
+            }
+            $view.RowFilter = ($clauses -join ' AND ')
+        }
+    } catch {
+        Write-Log "Set-PmGridFilter: '$text' failed — $($_.Exception.Message)"
+    }
+
+    if ($StatusLabel) {
+        $n = $view.Count
+        if ([string]::IsNullOrWhiteSpace($text)) { $StatusLabel.Text = "All rows: $n" }
+        else { $StatusLabel.Text = "Find '$text' — $n matching row(s)" }
+    }
+}
+
+function Show-PmFigurePicker {
+    # Lists the figures found in one parts-room cell and lets the technician
+    # choose which drawings to open.  Returns a string[] of "Figure X-Y"
+    # refs, or $null on cancel.  (PM_HEADLESS returns the dialog itself.)
+    param([string]$Title = 'Open Figures', [string[]]$Figures = @())
+
+    $figs = @(@($Figures) | Where-Object { -not [string]::IsNullOrWhiteSpace("$_") } | Select-Object -Unique)
+    if ($figs.Count -eq 0) { return $null }
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $Title
+    $form.Size = New-Object System.Drawing.Size(420, 400)
+    $form.MinimumSize = New-Object System.Drawing.Size(320, 260)
+    $form.StartPosition = 'CenterParent'
+    $form.FormBorderStyle = 'Sizable'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Dock = 'Top'
+    $lbl.Height = 30
+    $lbl.Text = "Select the figure(s) to open:"
+    $lbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $lbl.Padding = New-Object System.Windows.Forms.Padding(10, 0, 0, 0)
+    $form.Controls.Add($lbl)
+
+    $btnBar = New-Object System.Windows.Forms.Panel
+    $btnBar.Dock = 'Bottom'
+    $btnBar.Height = 52
+    $form.Controls.Add($btnBar)
+
+    $lb = New-Object System.Windows.Forms.ListBox
+    $lb.Dock = 'Fill'
+    $lb.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtended
+    $lb.IntegralHeight = $false
+    $lb.Font = New-Object System.Drawing.Font("Consolas", 10)
+    foreach ($f in $figs) { [void]$lb.Items.Add($f) }
+    if ($lb.Items.Count -gt 0) { $lb.SelectedIndex = 0 }
+    $form.Controls.Add($lb)
+    $lb.BringToFront()
+
+    $allBtn = New-Object System.Windows.Forms.Button
+    $allBtn.Text = "Select All"
+    $allBtn.Size = New-Object System.Drawing.Size(90, 30)
+    $allBtn.Location = New-Object System.Drawing.Point(10, 10)
+    $allBtn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $allBtn.FlatAppearance.BorderSize = 0
+    $allBtn.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $allBtn.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $allBtn.Add_Click({
+        for ($i = 0; $i -lt $lb.Items.Count; $i++) { $lb.SetSelected($i, $true) }
+    })
+    $btnBar.Controls.Add($allBtn)
+
+    $okBtn = New-Object System.Windows.Forms.Button
+    $okBtn.Text = "Open Selected"
+    $okBtn.Size = New-Object System.Drawing.Size(120, 30)
+    $okBtn.Location = New-Object System.Drawing.Point(110, 10)
+    $okBtn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $okBtn.FlatAppearance.BorderSize = 0
+    $okBtn.BackColor = [System.Drawing.Color]::FromArgb(52,152,219)
+    $okBtn.ForeColor = [System.Drawing.Color]::White
+    $okBtn.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $okBtn.Add_Click({
+        $sel = @()
+        foreach ($i in $lb.SelectedItems) { $sel += "$i" }
+        if ($sel.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show("Select at least one figure.", "Open Figures", "OK", "Information")
+            return
+        }
+        $form.Tag = ,$sel
+        $form.Close()
+    })
+    $btnBar.Controls.Add($okBtn)
+
+    $cancelBtn = New-Object System.Windows.Forms.Button
+    $cancelBtn.Text = "Cancel"
+    $cancelBtn.Size = New-Object System.Drawing.Size(90, 30)
+    $cancelBtn.Location = New-Object System.Drawing.Point(240, 10)
+    $cancelBtn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $cancelBtn.FlatAppearance.BorderSize = 0
+    $cancelBtn.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $cancelBtn.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $cancelBtn.Add_Click({ $form.Tag = $null; $form.Close() })
+    $btnBar.Controls.Add($cancelBtn)
+
+    $form.AcceptButton = $okBtn
+    $form.CancelButton = $cancelBtn
+    Apply-UiTheme -Root $form
+    if ($global:PM_HEADLESS) { return $form }
+    $form.ShowDialog() | Out-Null
+    return $form.Tag
+}
+
+function Get-PmFigureRefsFromCell {
+    # Extracts normalized "Figure X-Y" refs from a table cell.  Handles
+    #   "Figure 2-11 | Figure 2-8", the legacy "Figure 2-11|2-8" form,
+    #   and free-form text containing figure mentions.
+    param([string]$Text)
+
+    $refs = @()
+    foreach ($tok in @("$Text" -split '\s*[|,;]\s*')) {
+        $t = "$tok".Trim()
+        if (-not $t) { continue }
+        $m = [regex]::Match($t, '(?i)^\s*(?:figure\s*)?(\d+)\s*-\s*(\d+)\s*$')
+        if ($m.Success) {
+            $r = "Figure $($m.Groups[1].Value)-$($m.Groups[2].Value)"
+            if ($refs -notcontains $r) { $refs += $r }
+        }
+    }
+    if ($refs.Count -eq 0) {
+        foreach ($m in [regex]::Matches("$Text", '(?i)figure\s*(\d+)\s*-\s*(\d+)')) {
+            $r = "Figure $($m.Groups[1].Value)-$($m.Groups[2].Value)"
+            if ($refs -notcontains $r) { $refs += $r }
+        }
+    }
+    return $refs
+}
+
+function Open-PmPartsRoomFigures {
+    # A Parts Room cell in a book column lists the figures that part appears
+    # in ("Figure 2-3 | Figure 3-1").  Resolve the book from the column name
+    # (falling back to a search of every book) and let the technician pick
+    # which drawings to open.
+    param([string]$CellText, [string]$BookName = '')
+
+    $refs = @(Get-PmFigureRefsFromCell "$CellText")
+    if ($refs.Count -eq 0) {
+        if (-not $global:PM_HEADLESS) {
+            [System.Windows.Forms.MessageBox]::Show("This cell has no figure references.", "Open Figures", "OK", "Information")
+        }
+        return
+    }
+
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    $bookDir = $null
+
+    if ($BookName -and $cfg -and $cfg.Books) {
+        # Book columns are the sanitized book name (e.g. parens stripped), so
+        # match on a normalized form first, then on a prefix.
+        $normWant = ($BookName -replace '[^A-Za-z0-9]', '').ToLower()
+        $matchedName = $null
+        foreach ($bp in $cfg.Books.PSObject.Properties) {
+            if (($bp.Name -replace '[^A-Za-z0-9]', '').ToLower() -eq $normWant) { $matchedName = $bp.Name; break }
+        }
+        if (-not $matchedName) {
+            foreach ($bp in $cfg.Books.PSObject.Properties) {
+                $nb = ($bp.Name -replace '[^A-Za-z0-9]', '').ToLower()
+                if ($nb.StartsWith($normWant) -or $normWant.StartsWith($nb)) { $matchedName = $bp.Name; break }
+            }
+        }
+        if ($matchedName) {
+            $BookName = $matchedName
+            $bp2 = $cfg.Books.PSObject.Properties[$matchedName]
+            $bookDir = Get-PmBookDirectory -BookName $matchedName -VolumesToUrlCsvPath "$($bp2.Value.VolumesToUrlCsvPath)" -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+            Write-Log "Open-PmPartsRoomFigures: column '$BookName' matched book '$matchedName' -> '$bookDir'"
+        }
+    }
+
+    # Fallback: find the book that actually contains the first figure.
+    if (-not $bookDir -or -not (Test-Path (Join-Path $bookDir 'HTML and CSV Files'))) {
+        if ($cfg -and $cfg.Books) {
+            foreach ($bp in $cfg.Books.PSObject.Properties) {
+                $d = Get-PmBookDirectory -BookName $bp.Name -VolumesToUrlCsvPath "$($bp.Value.VolumesToUrlCsvPath)" -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+                if (Find-PmBookFigureHtml -BookDir $d -FigureRef $refs[0]) {
+                    $bookDir = $d
+                    $BookName = $bp.Name
+                    break
+                }
+            }
+        }
+    }
+
+    if (-not $bookDir) {
+        Write-Log "Open-PmPartsRoomFigures: could not resolve a book folder for figures: $($refs -join ', ')"
+        if (-not $global:PM_HEADLESS) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Could not find the book folder for:`r`n$($refs -join ', ')",
+                "Open Figures", "OK", "Warning")
+        }
+        return
+    }
+
+    Write-Log "Open-PmPartsRoomFigures: book='$BookName' dir='$bookDir' figures=$($refs -join ', ')"
+    $sel = Show-PmFigurePicker -Title "Open Figures — $BookName" -Figures $refs
+    if ($null -eq $sel) { return }
+    $sel = @($sel)
+    if ($sel.Count -gt 6) {
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            "Open $($sel.Count) figure windows?", "Open Figures",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question)
+        if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    }
+    foreach ($r in $sel) {
+        Open-PmBookFigure -BookName $BookName -BookDir $bookDir -FigureRef $r | Out-Null
+    }
 }
 
 function Add-PmListRightClickSelect {
@@ -7651,9 +8101,32 @@ function Get-EmarsMachineDesc {
 }
 
 function Get-EmarsWoColIndex {
-    # Column index for the first header name present in $Idx.
+    # Column index for the first header that matches one of $Names.
+    # Matching is tolerant — exact, then case-insensitive, then
+    # "normalized contains" (ignores spaces/punctuation) — so header
+    # variations like 'Dt Due', 'DT DUE', 'Due Date', 'Due' all resolve.
+    # Without this, a header rename silently disabled the date-window
+    # filter and the lookup returned work orders outside the criteria.
     param($Idx, [string[]]$Names)
-    foreach ($n in $Names) { if ($Idx.ContainsKey($n)) { return [int]$Idx[$n] } }
+    if ($null -eq $Idx -or $Idx.Count -eq 0) { return -1 }
+    $keys = @($Idx.Keys)
+
+    foreach ($n in $Names) {
+        if ($Idx.ContainsKey($n)) { return [int]$Idx[$n] }
+    }
+    foreach ($n in $Names) {
+        foreach ($k in $keys) {
+            if ([string]::Equals("$k", $n, [System.StringComparison]::OrdinalIgnoreCase)) { return [int]$Idx[$k] }
+        }
+    }
+    foreach ($n in $Names) {
+        $nn = ("$n" -replace '[^A-Za-z0-9]', '').ToUpper()
+        if (-not $nn) { continue }
+        foreach ($k in $keys) {
+            $kk = ("$k" -replace '[^A-Za-z0-9]', '').ToUpper()
+            if ($kk -eq $nn -or $kk.Contains($nn)) { return [int]$Idx[$k] }
+        }
+    }
     return -1
 }
 
@@ -7716,20 +8189,20 @@ function ConvertFrom-EmarsWoSearchResponse {
     }
     if (-not $separator) { $separator = ',' }
 
-    # ---- Column index map ----
+    # ---- Column index map (tolerant aliases: eMARS header spellings vary) ----
     $idx = @{}
     for ($i = 0; $i -lt $headerCount; $i++) { $idx[$headers[$i]] = $i }
-    $colReg    = Get-EmarsWoColIndex $idx @('Reg No')
-    $colWoNo   = Get-EmarsWoColIndex $idx @('WO No')
-    $colWC     = Get-EmarsWoColIndex $idx @('WC')
-    $colAcro   = Get-EmarsWoColIndex $idx @('Acronym')
-    $colCC     = Get-EmarsWoColIndex $idx @('CC')
-    $colEquip  = Get-EmarsWoColIndex $idx @('Equip No')
-    $colStts   = Get-EmarsWoColIndex $idx @('Stts')
-    $colCrew   = Get-EmarsWoColIndex $idx @('Crew')
-    $colIssued = Get-EmarsWoColIndex $idx @('Dt Issued')
-    $colDue    = Get-EmarsWoColIndex $idx @('Dt Due')
-    $colDesc   = Get-EmarsWoColIndex $idx @('WO Description')
+    $colReg    = Get-EmarsWoColIndex $idx @('Reg No','RegNo','Register','Reg')
+    $colWoNo   = Get-EmarsWoColIndex $idx @('WO No','WONo','WO Number','WO#','Wo')
+    $colWC     = Get-EmarsWoColIndex $idx @('WC','Work Code')
+    $colAcro   = Get-EmarsWoColIndex $idx @('Acronym','Acr')
+    $colCC     = Get-EmarsWoColIndex $idx @('CC','Class Code')
+    $colEquip  = Get-EmarsWoColIndex $idx @('Equip No','Equip','Equipment','EquipNo')
+    $colStts   = Get-EmarsWoColIndex $idx @('Stts','Status','St')
+    $colCrew   = Get-EmarsWoColIndex $idx @('Crew','Crew ID')
+    $colIssued = Get-EmarsWoColIndex $idx @('Dt Issued','Date Issued','Issued','Issued Date','Dt Iss')
+    $colDue    = Get-EmarsWoColIndex $idx @('Dt Due','Due Date','Due','Due Dt')
+    $colDesc   = Get-EmarsWoColIndex $idx @('WO Description','Description','Desc')
 
     $filterCol = -1
     if ($FilterMode -eq 'Due')    { $filterCol = $colDue }
@@ -7737,6 +8210,10 @@ function ConvertFrom-EmarsWoSearchResponse {
     $applyFilter = ($filterCol -ge 0 -and $WindowFrom -ne [DateTime]::MinValue -and $WindowTo -ne [DateTime]::MinValue)
     $winFrom = $WindowFrom.Date
     $winTo   = $WindowTo.Date
+    Write-Log "ConvertFrom-EmarsWoSearchResponse[$Tag]: headers=$headerCount wo=$colWoNo reg=$colReg acr=$colAcro equip=$colEquip due=$colDue issued=$colIssued; filterMode=$FilterMode applyFilter=$applyFilter"
+    if ($WindowFrom -ne [DateTime]::MinValue -and -not $applyFilter) {
+        Write-Log "  WARNING: date window requested but the '$FilterMode' date column was not found — rows cannot be date-filtered. Headers: $($headers -join ' | ')"
+    }
 
     # ---- Parse loop ----
     $out = @()
@@ -8224,12 +8701,34 @@ function Show-WorkOrderLookupDialog {
             return
         }
 
+        # Client-side enforcement of EVERY criterion: the eMARS query
+        # parameters are best-effort (the server may ignore or prefix-match
+        # them), so a row that fails a filter the user actually set is never
+        # shown.
         $machineFilter = "$($txtMach.Text)".Trim()
+        $regFilter     = "$($txtReg.Text)".Trim()
+        $woFilter      = "$($txtWo.Text)".Trim()
+        $norm = {
+            param($s)
+            return ("$s" -replace '[^A-Za-z0-9]', '').ToUpper()
+        }
         $shown = 0
+        $rejected = 0
         foreach ($row in $rows) {
+            if ($regFilter) {
+                if (-not (& $norm $row.RegisterNo).Contains((& $norm $regFilter))) { $rejected++; continue }
+            }
+            if ($woFilter) {
+                if (-not (& $norm $row.WorkOrderNo).Contains((& $norm $woFilter))) { $rejected++; continue }
+            }
             if ($machineFilter) {
-                $mid = "$($row.Acronym) $($row.Equipment)"
-                if ($mid -notmatch [regex]::Escape($machineFilter)) { continue }
+                $mid  = "$($row.Acronym) $($row.Equipment)"
+                $mid2 = "$($row.Acronym)-$($row.Equipment)"
+                $isMatch = ($mid -match [regex]::Escape($machineFilter)) -or
+                           ($mid2 -match [regex]::Escape($machineFilter)) -or
+                           ("$($row.Equipment)" -eq $machineFilter) -or
+                           ("$($row.Acronym)" -eq $machineFilter)
+                if (-not $isMatch) { $rejected++; continue }
             }
             $it = New-Object System.Windows.Forms.ListViewItem("$($row.WorkOrderNo)")
             $it.SubItems.Add("$($row.RegisterNo)") | Out-Null
@@ -8245,7 +8744,9 @@ function Show-WorkOrderLookupDialog {
             $script:woLookupRows += $row
             $shown++
         }
-        $statusLabel.Text = "$shown work order(s) in window. Double-click to view details, or select one and Add to Job Log."
+        Write-Log "Work Order Lookup: fetched=$($rows.Count) shown=$shown rejectedByClientFilters=$rejected (reg='$regFilter' wo='$woFilter' machine='$machineFilter' filter=$($cmbFilter.SelectedItem) $($fromDate.ToString('yyyy-MM-dd'))..$($toDate.ToString('yyyy-MM-dd')))"
+        $filterNote = if ($rejected -gt 0) { " ($rejected row(s) excluded by Register/WO#/Machine)" } else { "" }
+        $statusLabel.Text = "$shown work order(s) in window$filterNote. Double-click to view details, or select one and Add to Job Log."
     })
 
     $lv.Add_DoubleClick({
