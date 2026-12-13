@@ -1510,6 +1510,87 @@ function Save-PmConfig {
     Write-Log "Save-PmConfig: wrote $($json.Length) chars to $script:configPath"
 }
 
+function Initialize-PmErrorLogging {
+    # Routes otherwise-silent failures (event-handler exceptions, unhandled
+    # exceptions) into UI.log with full detail, so a crash leaves evidence
+    # instead of vanishing.
+    if ($script:pmErrorHooksInstalled) { return }
+    $script:pmErrorHooksInstalled = $true
+
+    try {
+        [System.Windows.Forms.Application]::add_ThreadException({
+            param($sender, $e)
+            try {
+                $ex = $e.Exception
+                Write-Log "UNHANDLED UI EXCEPTION: $($ex.GetType().FullName): $($ex.Message)"
+                if ($ex.InnerException) { Write-Log "  inner: $($ex.InnerException.GetType().FullName): $($ex.InnerException.Message)" }
+                Write-Log "  stack: $($ex.StackTrace)"
+                Flush-PmLog
+                [System.Windows.Forms.MessageBox]::Show(
+                    "An unexpected error occurred:`r`n$($ex.Message)`r`n`r`nDetails were written to UI.log.",
+                    "Parts Management", "OK", "Error")
+            } catch { }
+        })
+    } catch { Write-Log "Initialize-PmErrorLogging: could not hook ThreadException: $($_.Exception.Message)" }
+
+    try {
+        [AppDomain]::CurrentDomain.add_UnhandledException({
+            param($sender, $e)
+            try {
+                $ex = $e.ExceptionObject
+                Write-Log "UNHANDLED EXCEPTION: $($ex.GetType().FullName): $($ex.Message)"
+                Write-Log "  stack: $($ex.StackTrace)"
+                Flush-PmLog
+            } catch { }
+        })
+    } catch { }
+}
+
+function Write-PmDiagnostics {
+    # Dumps an environment + data snapshot into UI.log.  Used by the
+    # "Diagnostics" button so a support log contains everything needed to
+    # diagnose path/data problems.
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    Write-Log "===== DIAGNOSTICS $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ====="
+    Write-Log "PowerShell: $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition)); OS: $([System.Environment]::OSVersion.VersionString)"
+    Write-Log "Script: $PSCommandPath ; theme: $script:theme"
+    Write-Log "User: $env:USERNAME @ $env:COMPUTERNAME ; CWD: $((Get-Location).Path)"
+    $logPath = Join-Path ((Get-Location).Path) 'UI.log'
+    Write-Log "Log file: $logPath exists=$(Test-Path $logPath)"
+    if ($null -eq $cfg) { Write-Log "Config: NOT LOADED"; Flush-PmLog; return }
+
+    foreach ($p in @(
+        @{ N = 'Root';        V = "$($cfg.RootDirectory)" },
+        @{ N = 'PartsRoom';   V = "$($cfg.PartsRoomDirectory)" },
+        @{ N = 'PartsBooks';  V = "$($cfg.PartsBooksDirectory)" },
+        @{ N = 'DropdownCsvs';V = "$($cfg.DropdownCsvsDirectory)" })) {
+        Write-Log ("Path {0}: '{1}' exists={2}" -f $p.N, $p.V, (Test-Path $p.V))
+    }
+    if ($cfg.Books) {
+        $total = 0; $ok = 0
+        foreach ($bp in $cfg.Books.PSObject.Properties) {
+            $total++
+            $bd = Get-PmBookDirectory -BookName $bp.Name -VolumesToUrlCsvPath $bp.Value.VolumesToUrlCsvPath -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+            $has = Test-Path (Join-Path $bd 'CombinedSections')
+            if ($has) { $ok++ }
+            $sec = @(Get-ChildItem (Join-Path $bd 'CombinedSections') -Filter 'Section *.csv' -File -ErrorAction SilentlyContinue).Count
+            Write-Log ("Book '{0}': dir='{1}' combinedSections={2} sections={3}" -f $bp.Name, $bd, $has, $sec)
+        }
+        Write-Log "Books: total=$total withData=$ok"
+    }
+    $prCsv = @(Get-ChildItem -Path "$($cfg.PartsRoomDirectory)" -Filter '*.csv' -File -ErrorAction SilentlyContinue)
+    Write-Log "Parts Room CSVs: $($prCsv.Count) -> $(($prCsv | ForEach-Object { "$($_.Name) ($([Math]::Round($_.Length/1KB)) KB)" }) -join '; ')"
+    Write-Log "eDAC URL configured: $(-not [string]::IsNullOrWhiteSpace("$($cfg.WorkTracking.eDacUrl)"))"
+    Write-Log "eMARS: origin='$($cfg.WorkTracking.EmarsOrigin)' site='$($cfg.WorkTracking.EmarsSite)' subsite='$($cfg.WorkTracking.EmarsSubsite)' user='$($cfg.WorkTracking.EmarsUser)'"
+    Write-Log "Jobs: $(@(Get-Jobs).Count) ; Breaks: $(@(Get-Breaks).Count) ; Historian: $(@(Get-HistorianEvents).Count)"
+    $wsDir = "$($cfg.WorkTracking.WeeklyWorksheetsDirectory)"
+    Write-Log "Worksheet dir: '$wsDir' exists=$(Test-Path $wsDir) files=$(@(Get-ChildItem $wsDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count)"
+    $pmDir = "$($cfg.WorkTracking.PmChecklistsDirectory)"
+    Write-Log "PM archive dir: '$pmDir' exists=$(Test-Path $pmDir) json=$(@(Get-ChildItem $pmDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count)"
+    Write-Log "===== END DIAGNOSTICS ====="
+    Flush-PmLog
+}
+
 # HTML DOM helpers — one implementation of the COM HTMLFile load with the
 # IHTMLDocument2_write / raw-write fallback that was copy-pasted into four
 # parsers, plus the matching cleanup.
@@ -2301,8 +2382,40 @@ function Show-PmBookTableViewer {
         [string]$BookDirectory = ''
     )
 
-    $bookDir = if ($BookDirectory) { $BookDirectory }
-               else { Get-PmBookDirectory -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath }
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+
+    # ---- Resolve the book folder, with fallbacks -------------------------
+    # 1) explicit directory  2) passed Volumes path  3) <PartsBooks>\<name>
+    # 4) the config's own Volumes path for this book
+    # 5) a folder whose name matches the book name or its sanitized form.
+    $bookDir = $null
+    if ($BookDirectory) { $bookDir = $BookDirectory }
+    elseif ($VolumesToUrlCsvPath) { $bookDir = Split-Path -Path $VolumesToUrlCsvPath -Parent }
+    if (-not $bookDir) {
+        $bookDir = Get-PmBookDirectory -BookName $BookName -VolumesToUrlCsvPath '' -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+    }
+    if (-not (Test-Path (Join-Path $bookDir 'CombinedSections'))) {
+        Write-Log "Show-PmBookTableViewer: '$BookName' not found at '$bookDir' — trying config entry / folder search."
+        $bp = $null
+        if ($cfg -and $cfg.Books) { $bp = $cfg.Books.PSObject.Properties[$BookName] }
+        if ($bp -and "$($bp.Value.VolumesToUrlCsvPath)") {
+            $try = Split-Path -Path "$($bp.Value.VolumesToUrlCsvPath)" -Parent
+            if (Test-Path (Join-Path $try 'CombinedSections')) { $bookDir = $try }
+        }
+    }
+    if (-not (Test-Path (Join-Path $bookDir 'CombinedSections'))) {
+        $wantNames = @($BookName, (Sanitize-BookFolderName $BookName))
+        $booksRoot = "$($cfg.PartsBooksDirectory)"
+        if ($booksRoot -and (Test-Path $booksRoot)) {
+            foreach ($d in @(Get-ChildItem -Path $booksRoot -Directory -ErrorAction SilentlyContinue)) {
+                if ($wantNames -contains $d.Name -and (Test-Path (Join-Path $d.FullName 'CombinedSections'))) {
+                    $bookDir = $d.FullName
+                    break
+                }
+            }
+        }
+    }
+    Write-Log "Show-PmBookTableViewer: book='$BookName' dir='$bookDir' combinedSections=$((Test-Path (Join-Path $bookDir 'CombinedSections')))"
 
     # Reuse an already-open viewer for the same book.
     if (-not $script:pmBookViewers) { $script:pmBookViewers = @{} }
@@ -2314,7 +2427,7 @@ function Show-PmBookTableViewer {
         }
     }
 
-    $sheets = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $BookDirectory)
+    $sheets = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $bookDir)
     if ($sheets.Count -eq 0) {
         Write-Log "Show-PmBookTableViewer: no CombinedSections data for '$BookName' (bookDir=$bookDir)"
         if (-not $global:PM_HEADLESS) {
@@ -2383,7 +2496,9 @@ function Show-PmBookTableViewer {
 
     $btnReload = New-Button "Reload" {
         try {
-            $fresh = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $BookDirectory)
+            # Re-resolve through the viewer's own folder logic, so a book that
+            # was located via the fallback search reloads from the same dir.
+            $fresh = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $bookDir)
             if ($fresh.Count -gt 0) {
                 $tabs.TabPages.Clear()
                 Add-PmSheetTabs -Tabs $tabs -Sheets $fresh -StatusLabel $status -GridDecorator $gridDecorator
@@ -2522,19 +2637,28 @@ function Update-PmPartsBookButtons {
     foreach ($bookProp in $cfg.Books.PSObject.Properties) {
         $bookName = $bookProp.Name
         if ($existing.ContainsKey($bookName)) { continue }
-        $bookDir = Get-PmBookDirectory -BookName $bookName -VolumesToUrlCsvPath $bookProp.Value.VolumesToUrlCsvPath -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
-        if (-not (Test-Path (Join-Path $bookDir 'CombinedSections'))) { continue }
+        $volumesCsvPath = "$($bookProp.Value.VolumesToUrlCsvPath)"
+        $bookDir = Get-PmBookDirectory -BookName $bookName -VolumesToUrlCsvPath $volumesCsvPath -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+        if (-not (Test-Path (Join-Path $bookDir 'CombinedSections'))) {
+            Write-Log "Update-PmPartsBookButtons: skipping '$bookName' — no CombinedSections folder at '$bookDir'"
+            continue
+        }
+        # The Tag carries BOTH the display name and the config's Volumes-to-URL
+        # path: the viewer then resolves the folder exactly the same way the
+        # button list did (folder names may differ from config keys when
+        # Sanitize-BookFolderName rewrote invalid characters).
         $button = New-Button $bookName -Action {
             $tag = $this.Tag
-            Write-Log "Button clicked for book: $($tag.Name)"
+            Write-Log "Button clicked for book: $($tag.Name) (volumesCsv='$($tag.Volumes)')"
             try {
-                Show-PmBookTableViewer -BookName $tag.Name
+                Show-PmBookTableViewer -BookName $tag.Name -VolumesToUrlCsvPath $tag.Volumes
             } catch {
-                Write-Log "Book view failed for $($tag.Name): $($_.Exception.Message)"
+                Write-Log "Book view failed for $($tag.Name): $($_.Exception.GetType().Name): $($_.Exception.Message)"
+                Write-Log "Book view stack: $($_.ScriptStackTrace)"
                 [System.Windows.Forms.MessageBox]::Show(
                     "Could not open book view:`r`n$($_.Exception.Message)", "Parts Book", "OK", "Error")
             }
-        } -Tag @{ Name = $bookName } -Style 'Ghost'
+        } -Tag @{ Name = $bookName; Volumes = $volumesCsvPath } -Style 'Ghost'
         $Panel.Controls.Add($button)
         $added++
     }
@@ -2983,7 +3107,8 @@ function Create-ExcelFromCsv {
         [string]$siteName,
         [string]$csvDirectory,
         [string]$excelDirectory,
-        [string]$tableName = "My_Parts_Room"
+        [string]$tableName = "My_Parts_Room",
+        [switch]$NoAutoOpen
     )
 
     $excel = $null
@@ -3178,7 +3303,9 @@ function Create-ExcelFromCsv {
 
         # Open the result in the built-in spreadsheet viewer (no Excel needed;
         # the viewer's "Open in Excel" button keeps the external option).
-        if ($excelFilePath -and (Test-Path $excelFilePath)) {
+        # Callers that build several artifacts (e.g. the Parts Book Creator)
+        # pass -NoAutoOpen to avoid surprise windows.
+        if (-not $NoAutoOpen -and $excelFilePath -and (Test-Path $excelFilePath)) {
             try { Show-PmSpreadsheetViewer -Path $excelFilePath } catch { }
         }
     }
@@ -4608,7 +4735,8 @@ function Show-PartsBookCreatorDialog {
                 $siteName = [System.IO.Path]::GetFileNameWithoutExtension($partsRoomCsv)
                 Create-ExcelFromCsv -siteName $siteName `
                     -csvDirectory $script:config.PartsRoomDirectory `
-                    -excelDirectory $script:config.PartsRoomDirectory
+                    -excelDirectory $script:config.PartsRoomDirectory `
+                    -NoAutoOpen
             }
 
             $progress.Form.Close()
@@ -5153,8 +5281,26 @@ function ConvertFrom-eDacWorksheet {
             $text = ($row.innerText -replace '\s+', ' ').Trim()
             if ([string]::IsNullOrWhiteSpace($text)) { $lastWasDataRow = $false; continue }
 
-            if ($text -match 'Scheduled Date\s*:') {
+            if ($text -match 'Scheduled\s*Date\s*:') {
+                # Compare as DATES, not plain strings — the page may render the
+                # date in a different format than the caller's TargetDate.
                 $inTargetSection = $text.Contains($TargetDate)
+                if (-not $inTargetSection) {
+                    $cand = $null
+                    $dm = [regex]::Match($text, '(\d{1,2}-[A-Za-z]{3}-\d{2,4})|(\d{1,2}/\d{1,2}/\d{2,4})|(\d{4}-\d{2}-\d{2})')
+                    if ($dm.Success) { $cand = $dm.Value.Trim() }
+                    if ($cand) {
+                        $formats = @('dd-MMM-yy','dd-MMM-yyyy','M/d/yyyy','M/d/yy','MM/dd/yyyy','yyyy-MM-dd')
+                        $d1 = $null; $d2 = $null
+                        foreach ($fmt in $formats) {
+                            if (-not $d1) { try { $d1 = [DateTime]::ParseExact($cand, $fmt, [System.Globalization.CultureInfo]::InvariantCulture) } catch { } }
+                        }
+                        foreach ($fmt in $formats) {
+                            if (-not $d2) { try { $d2 = [DateTime]::ParseExact($TargetDate, $fmt, [System.Globalization.CultureInfo]::InvariantCulture) } catch { } }
+                        }
+                        if ($d1 -and $d2) { $inTargetSection = ($d1.Date -eq $d2.Date) }
+                    }
+                }
                 $lastWasDataRow  = $false
                 continue
             }
@@ -11632,16 +11778,21 @@ function Get-WorksheetPmRows {
     param([DateTime]$Date)
 
     $ws = Get-WeeklyWorksheet -Date $Date
-    if ($null -eq $ws) { return ,@() }
+    if ($null -eq $ws) {
+        Write-Log "Get-WorksheetPmRows: no worksheet file for $($Date.ToString('yyyy-MM-dd'))"
+        return ,@()
+    }
 
     $rows = @()
+    $nonPmRows = 0
     foreach ($row in @($ws.Rows)) {
-        if ("$($row.RowType)" -notin @('A', 'B')) { continue }
+        if ("$($row.RowType)" -notin @('A', 'B')) { $nonPmRows++; continue }
         $mno = "$($row.Equipment)".Trim()
         $mnoInt = 0
-        if (-not [int]::TryParse($mno, [ref]$mnoInt)) { continue }
+        if (-not [int]::TryParse($mno, [ref]$mnoInt)) { $nonPmRows++; continue }
         $rows += $row
     }
+    Write-Log "Get-WorksheetPmRows: date=$($Date.ToString('yyyy-MM-dd')) totalRows=$(@($ws.Rows).Count) pmRows=$($rows.Count) skipped=$nonPmRows"
     return ,$rows
 }
 
@@ -11655,6 +11806,7 @@ function Show-PmFetchEmarsDialog {
     # Returns the Import-PmChecklistFromEmars summary (single fetch),
     # an ARRAY of summaries (bulk fetch), or $null on cancel.
     if ([string]::IsNullOrWhiteSpace((Get-EmarsSetting -Name 'EmarsSite'))) {
+        Write-Log "Show-PmFetchEmarsDialog: blocked — EmarsSite is not configured."
         [System.Windows.Forms.MessageBox]::Show(
             "eMARS Site ID is not configured.`r`n`r`nSet it under Settings -> Work Tracking -> eMARS (PM Checklist Fetch).",
             "Fetch from eMARS", "OK", "Information")
@@ -11856,6 +12008,7 @@ function Show-PmFetchEmarsDialog {
         $form.Refresh()
 
         $pmRows = Get-WorksheetPmRows -Date $filterDate
+        Write-Log "Show-PmFetchEmarsDialog: Load Worksheet PMs — date=$filterDateStr pmRows=$($pmRows.Count)"
         if ($pmRows.Count -eq 0) {
             $status.Text = "No PM rows on the Weekly Worksheet for $filterDateStr.`r`nFetch the worksheet first (Work Tracking -> Weekly Worksheet -> Fetch from eDAC), then load again."
             $status.ForeColor = [System.Drawing.Color]::FromArgb(231,76,60)
@@ -12667,15 +12820,27 @@ function Setup-WeeklyWorksheetSubTab {
 
     $fetchBtn = New-Button "Fetch from eDAC" {
         $url = "$($script:config.WorkTracking.eDacUrl)".Trim()
+        Write-Log "eDAC fetch: starting (url configured: $(-not [string]::IsNullOrWhiteSpace($url)))"
         if ([string]::IsNullOrWhiteSpace($url)) {
             [System.Windows.Forms.MessageBox]::Show(
                 "No eDAC URL configured.`r`n`r`nSet WorkTracking.eDacUrl in the Settings tab, or use Paste HTML.",
                 "No URL", "OK", "Warning")
             return
         }
+        $resp = $null
+        $html = $null
         try {
+            Write-Log "eDAC fetch: GET $url"
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
             $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30
-            $summary = New-WorksheetFromHtml -Html $resp.Content -Source 'url'
+            $sw.Stop()
+            $html = "$($resp.Content)"
+            Write-Log "eDAC fetch: HTTP $($resp.StatusCode) in $($sw.ElapsedMilliseconds) ms, $($html.Length) chars (content-type '$($resp.Headers['Content-Type'])')"
+            # Keep the raw page on disk for diagnosis (overwritten each fetch).
+            $dump = Save-DebugHtml -Html $html -Tag 'edac-last'
+            Write-Log "eDAC fetch: raw page dumped to $dump"
+
+            $summary = New-WorksheetFromHtml -Html $html -Source 'url'
             $script:wsWorksheet = Get-WeeklyWorksheet -Date $script:wsDatePicker.Value.Date
             Refresh-WeeklyWorksheetList
 			Refresh-JobLogList
@@ -12684,8 +12849,18 @@ function Setup-WeeklyWorksheetSubTab {
                    (($summary.Saved | ForEach-Object { "  $($_.Date) — $($_.Rows) row(s)" }) -join "`r`n")
             [System.Windows.Forms.MessageBox]::Show($msg, "Fetch Complete", "OK", "Information")
         } catch {
-            Write-Log "Weekly Worksheet fetch failed: $($_.Exception.Message)"
-            [System.Windows.Forms.MessageBox]::Show("Fetch failed:`r`n$($_.Exception.Message)", "Error", "OK", "Error")
+            $ex = $_.Exception
+            Write-Log "eDAC fetch FAILED: $($ex.GetType().FullName): $($ex.Message)"
+            if ($ex.InnerException) { Write-Log "eDAC fetch inner: $($ex.InnerException.GetType().FullName): $($ex.InnerException.Message)" }
+            Write-Log "eDAC fetch stack: $($_.ScriptStackTrace)"
+            if ($html) {
+                $dump = Save-DebugHtml -Html $html -Tag 'edac-failed'
+                Write-Log "eDAC fetch: failing page saved to $dump"
+            }
+            Flush-PmLog
+            [System.Windows.Forms.MessageBox]::Show(
+                "Fetch failed:`r`n$($ex.Message)`r`n`r`nDetails are in UI.log (and any fetched page is in the Debug Dumps folder).",
+                "Error", "OK", "Error")
         }
     } -Style 'Primary' -Width 160 -Height 32 -TextAlign MiddleCenter
     $fetchBtn.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
@@ -15013,8 +15188,10 @@ function Format-eDacDate {
 function Get-WeeklyWorksheetDir {
     $rel = $script:config.WorkTracking.WeeklyWorksheetsDirectory
     if ([string]::IsNullOrWhiteSpace($rel)) { throw "WorkTracking.WeeklyWorksheetsDirectory not set." }
-    if ([System.IO.Path]::IsPathRooted($rel)) { return $rel }
-    $dir = Join-Path $script:config.RootDirectory $rel
+    # Both relative and absolute paths must be ensured to exist — the old
+    # code only created the folder in the relative branch, so an absolute
+    # path pointing at a missing folder made every save fail.
+    $dir = if ([System.IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path $script:config.RootDirectory $rel }
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     return $dir
 }
@@ -15028,7 +15205,10 @@ function Get-WeeklyWorksheet {
     param([DateTime]$Date)
 
     $path = Get-WeeklyWorksheetPath -Date $Date
-    if (-not (Test-Path $path)) { return $null }
+    if (-not (Test-Path $path)) {
+        Write-Log "Get-WeeklyWorksheet: no file for $($Date.ToString('yyyy-MM-dd')) at $path"
+        return $null
+    }
     try {
         $raw = Get-Content -Path $path -Raw -Encoding UTF8
         if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
@@ -15043,6 +15223,8 @@ function Save-WeeklyWorksheet {
     param([DateTime]$Date, $Worksheet)
 
     $path = Get-WeeklyWorksheetPath -Date $Date
+    $dir  = Split-Path -Path $path -Parent
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $tmp  = "$path.tmp"
     try {
         $Worksheet | ConvertTo-Json -Depth 12 | Set-Content -Path $tmp -Encoding UTF8
@@ -15265,6 +15447,7 @@ function New-WorksheetFromHtml {
     param([string]$Html, [string]$Source)
 
     if ([string]::IsNullOrWhiteSpace($Html)) { throw "No HTML provided." }
+    Write-Log "New-WorksheetFromHtml: received $($Html.Length) chars from source '$Source'"
 
     # Detect all Scheduled Date values in the file.
     #
@@ -15280,6 +15463,33 @@ function New-WorksheetFromHtml {
     foreach ($m in $matches) {
         $v = $m.Groups[1].Value.Trim()
         if ($v -and $foundDates -notcontains $v) { $foundDates += $v }
+    }
+
+    # Tolerant fallback: look in the 300 chars after every "Scheduled Date"
+    # label for any common date form (the page markup/format varies).
+    if ($foundDates.Count -eq 0) {
+        $labelHits = [regex]::Matches($Html, '(?i)Scheduled\s*Date')
+        foreach ($lh in $labelHits) {
+            $start = $lh.Index + $lh.Length
+            $len   = [Math]::Min(300, $Html.Length - $start)
+            if ($len -le 0) { continue }
+            $chunk = $Html.Substring($start, $len)
+            $dm = [regex]::Match($chunk, '(\d{1,2}-[A-Za-z]{3}-\d{2,4})|(\d{1,2}/\d{1,2}/\d{2,4})|(\d{4}-\d{2}-\d{2})')
+            if (-not $dm.Success) { continue }
+            $cand = $dm.Value.Trim()
+            foreach ($fmt in @('dd-MMM-yy','dd-MMM-yyyy','M/d/yyyy','M/d/yy','MM/dd/yyyy','yyyy-MM-dd')) {
+                try {
+                    $dtProbe = [DateTime]::ParseExact($cand, $fmt, [System.Globalization.CultureInfo]::InvariantCulture)
+                    $norm = $dtProbe.ToString('dd-MMM-yy', [System.Globalization.CultureInfo]::InvariantCulture).ToUpper()
+                    if ($foundDates -notcontains $norm) { $foundDates += $norm }
+                    Write-Log "New-WorksheetFromHtml: tolerant date '$cand' -> '$norm'"
+                    break
+                } catch { }
+            }
+        }
+        if ($foundDates.Count -gt 0) {
+            Write-Log "New-WorksheetFromHtml: using tolerant date detection ($($foundDates.Count) date(s))."
+        }
     }
 
     if ($foundDates.Count -eq 0) {
@@ -15303,8 +15513,11 @@ function New-WorksheetFromHtml {
         foreach ($target in $foundDates) {
             # Convert 20-SEP-26 -> 2026-09-20
             $dt = $null
-            try { $dt = [DateTime]::ParseExact($target, 'dd-MMM-yy', [System.Globalization.CultureInfo]::InvariantCulture) }
-            catch {
+            foreach ($fmt in @('dd-MMM-yy','dd-MMM-yyyy','M/d/yyyy','M/d/yy','MM/dd/yyyy','yyyy-MM-dd')) {
+                if ($dt) { break }
+                try { $dt = [DateTime]::ParseExact($target, $fmt, [System.Globalization.CultureInfo]::InvariantCulture) } catch { }
+            }
+            if (-not $dt) {
                 Write-Log "New-WorksheetFromHtml: could not parse date '$target' — skipping"
                 continue
             }
@@ -18358,6 +18571,20 @@ function Show-MainForm {
         @{Text="Remove Parts Book";              Action={ Remove-PartsBook -config $config };                     Style='Danger' }
         @{Text="Add Same Day Parts Room";        Action={ Add-SameDayPartsRoom };                                 Style='Success' }
         @{Text="Remove Same Day Parts Room";     Action={ Remove-SameDayPartsRoom -config $config };              Style='Danger' }
+        @{Text="Diagnostics → UI.log";           Action={
+            try {
+                Write-PmDiagnostics
+                $logPath = Join-Path ((Get-Location).Path) 'UI.log'
+                if (Test-Path $logPath) { Start-Process $logPath }
+                else {
+                    [System.Windows.Forms.MessageBox]::Show(
+                        "Diagnostics written, but UI.log was not found at:`r`n$logPath",
+                        "Diagnostics", "OK", "Warning")
+                }
+            } catch {
+                [System.Windows.Forms.MessageBox]::Show("Diagnostics failed: $($_.Exception.Message)", "Diagnostics", "OK", "Error")
+            }
+        };                                                                                                        Style='Ghost' }
     )
 
     foreach ($actionButton in $actionButtons) {
@@ -18366,6 +18593,8 @@ function Show-MainForm {
     }
 
     Write-Log "UI setup completed"
+    # Capture otherwise-silent event-handler failures into UI.log.
+    Initialize-PmErrorLogging
     # Responsive layout: rescale every tab when the window is resized
     # (2.6" x 3.9" minimum up to full screen).
     Initialize-ResponsiveLayout -Form $form
