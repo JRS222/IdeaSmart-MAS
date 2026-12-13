@@ -5263,6 +5263,9 @@ function Get-PartsBookTreeHtml {
     $form.Controls.Add($txtPaste)
     $txtPaste.BringToFront()
 
+    # Offline path: import a previously saved <select> page or text dump.
+    Add-PmPasteFileLoader -Bar $btnBar -TextBox $txtPaste | Out-Null
+
     $form.CancelButton = $cancelBtn
     $form.ShowDialog() | Out-Null
     return $form.Tag
@@ -7407,6 +7410,100 @@ function Write-DefaultConfigFile {
     return $path
 }
 
+function Get-PmEmarsIdentityFromText {
+    # Extracts ONLY the user's own p_user and p_site from a pasted eMARS URL or
+    # an applet <param> block.  Nothing else is read — no cookies, no session,
+    # no other fields.  Returns @{ User = ''; Site = '' }.
+    param([string]$Text)
+    $ident = @{ User = ''; Site = '' }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $ident }
+    $t = "$Text"
+
+    $userMatch = [regex]::Match($t, '(?is)p_user\s*["'']?\s*[=>]\s*["'']?([^"''&>\s]+)')
+    if (-not $userMatch.Success) {
+        # applet form: <param name="p_user" value="...">
+        $userMatch = [regex]::Match($t, '(?is)name\s*=\s*["'']?p_user["'']?[^>]*value\s*=\s*["'']([^"'']+)')
+    }
+    if ($userMatch.Success) { $ident.User = $userMatch.Groups[1].Value.Trim() }
+
+    # p_site (exact), not p_site_id or p_site_name.
+    $siteMatch = [regex]::Match($t, '(?i)(?<![\w])p_site\s*["'']?\s*[=>]\s*["'']?([^"''&>\s]+)')
+    if (-not $siteMatch.Success) {
+        $siteMatch = [regex]::Match($t, '(?is)name\s*=\s*["'']?p_site["'']?[^>]*value\s*=\s*["'']([^"'']+)')
+    }
+    if ($siteMatch.Success) { $ident.Site = $siteMatch.Groups[1].Value.Trim() }
+
+    return $ident
+}
+
+function Show-PmEmarsLoginHelper {
+    # Instructions + paste box.  The user signs in to eMARS themselves and
+    # pastes the URL (or the applet <param> block) of the page they see; ONLY
+    # their p_user and p_site are read from that text.  Returns
+    # @{ User; Site } when saved, $null when cancelled.  PM_HEADLESS returns
+    # the form instead (for tests).
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Set my eMARS user & site'
+    $form.Size = New-Object System.Drawing.Size(760, 560)
+    $form.StartPosition = 'CenterParent'
+    $form.FormBorderStyle = 'Sizable'
+    $form.MinimizeBox = $false
+    $form.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.Tag = $null
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Location = New-Object System.Drawing.Point(16, 10)
+    $lbl.Size = New-Object System.Drawing.Size(720, 96)
+    $lbl.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $lbl.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $lbl.Text = "Sign in to eMARS in your browser with YOUR OWN account, open the stockroom page,`r`n" +
+                "then copy the page address from the address bar (it contains p_user=… and p_site=…)`r`n" +
+                "or right-click → Inspect and copy the <param> block holding p_user / p_site.`r`n`r`n" +
+                "Paste that text below. ONLY your p_user and p_site are read — nothing else is captured."
+    $form.Controls.Add($lbl)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Multiline = $true
+    $txt.ScrollBars = 'Both'
+    $txt.WordWrap = $false
+    $txt.Font = New-Object System.Drawing.Font('Consolas', 9)
+    $txt.Location = New-Object System.Drawing.Point(16, 112)
+    $txt.Size = New-Object System.Drawing.Size(720, 340)
+    $form.Controls.Add($txt)
+
+    $btnLoad = Add-PmPasteFileLoader -Bar $form -TextBox $txt -X 16 -Y 458
+    $btnLoad.Size = New-Object System.Drawing.Size(130, 30)
+
+    $btnSave = New-Object System.Windows.Forms.Button
+    $btnSave.Text = 'Parse & Save'
+    $btnSave.Location = New-Object System.Drawing.Point(610, 458)
+    $btnSave.Size = New-Object System.Drawing.Size(126, 32)
+    $btnSave.FlatStyle = 'Flat'
+    $btnSave.FlatAppearance.BorderSize = 0
+    $btnSave.BackColor = [System.Drawing.Color]::FromArgb(39,174,96)
+    $btnSave.ForeColor = [System.Drawing.Color]::White
+    $btnSave.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+    $btnSave.Cursor = 'Hand'
+    $btnSave.Add_Click({
+        $ident = Get-PmEmarsIdentityFromText -Text $txt.Text
+        if (-not $ident.User -and -not $ident.Site) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "No p_user / p_site found in the pasted text.`r`nPaste the page URL or the <param> block that names them.",
+                'eMARS identity', 'OK', 'Warning')
+            return
+        }
+        $form.Tag = $ident
+        $form.Close()
+    }.GetNewClosure())
+    $form.Controls.Add($btnSave)
+
+    $form.AcceptButton = $btnSave
+    if ($global:PM_HEADLESS) { return $form }
+    $form.ShowDialog() | Out-Null
+    return $form.Tag
+}
+
 function Show-InstallationWizard {
     # Guided setup. Returns $true if config was written, $false otherwise.
     param([string]$InitialRoot = '')
@@ -7996,6 +8093,9 @@ function Show-PartsVolumesWizard {
     $form.Controls.Add($txtPaste)
     $txtPaste.BringToFront()
 
+    # Offline path: import a previously saved <select> page or text dump.
+    Add-PmPasteFileLoader -Bar $btnBar -TextBox $txtPaste | Out-Null
+
     $form.CancelButton = $cancelBtn
     $form.ShowDialog() | Out-Null
 
@@ -8156,6 +8256,38 @@ function Get-SitesCsvFromCriteriaPage {
     throw "Could not locate the sites dropdown. Debug dump: $dumpPath"
 }
 
+function Add-PmPasteFileLoader {
+    # Adds a "Load from file…" button to a manual-paste wizard form so a
+    # previously saved <select> page (or plain-text dump) can be imported
+    # without the intranet.  Returns the button.
+    param(
+        [System.Windows.Forms.Control]$Bar,
+        [System.Windows.Forms.TextBox]$TextBox,
+        [int]$X = 12,
+        [int]$Y = 8
+    )
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = 'Load from file…'
+    $btn.Location = New-Object System.Drawing.Point($X, $Y)
+    $btn.Size = New-Object System.Drawing.Size(130, 28)
+    $btn.FlatStyle = 'Flat'
+    $btn.FlatAppearance.BorderSize = 0
+    $btn.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $btn.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $btn.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+    $btn.Cursor = 'Hand'
+    $btn.Add_Click({
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Filter = 'HTML or text (*.html;*.htm;*.txt)|*.html;*.htm;*.txt|All files (*.*)|*.*'
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            try { $TextBox.Text = [System.IO.File]::ReadAllText($dlg.FileName) } catch { }
+        }
+    }.GetNewClosure())
+    $Bar.Controls.Add($btn)
+    $btn.BringToFront()
+    return $btn
+}
+
 function Show-SitesWizard {
     $targetPath = Join-Path $script:config.DropdownCsvsDirectory 'Sites.csv'
 
@@ -8269,6 +8401,9 @@ function Show-SitesWizard {
     $txtPaste.Padding = New-Object System.Windows.Forms.Padding(8)
     $form.Controls.Add($txtPaste)
     $txtPaste.BringToFront()
+
+    # Offline path: import a previously saved <select> page or text dump.
+    Add-PmPasteFileLoader -Bar $btnBar -TextBox $txtPaste | Out-Null
 
     $form.CancelButton = $cancelBtn
     $form.ShowDialog() | Out-Null
@@ -13424,6 +13559,9 @@ function Show-PmChecklistPasteDialog {
     $form.Controls.Add($txtPaste)
     $txtPaste.BringToFront()
 
+    # Offline path: import a previously saved <select> page or text dump.
+    Add-PmPasteFileLoader -Bar $btnBar -TextBox $txtPaste | Out-Null
+
     # Do NOT set AcceptButton — Enter must insert newlines
     $form.CancelButton = $cancelBtn
 
@@ -14433,6 +14571,9 @@ function Show-WorksheetPasteDialog {
     $form.Controls.Add($txtPaste)
     $txtPaste.BringToFront()
 
+    # Offline path: import a previously saved <select> page or text dump.
+    Add-PmPasteFileLoader -Bar $btnBar -TextBox $txtPaste | Out-Null
+
     $form.CancelButton = $cancelBtn
     $form.ShowDialog() | Out-Null
     return $form.Tag
@@ -14748,6 +14889,111 @@ function Get-HistorianKindLabel {
         'worksheet'     { return 'Worksheet' }
         default         { return "$Kind" }
     }
+}
+
+# ============================================================
+# Historian <-> parts-book insight layer
+# ============================================================
+# The pre-cross-referenced book data lets historian events (jobs, worksheets,
+# PM checklists) be tied back to the exact figures/rows their parts came from.
+
+function Resolve-PmHistorianContext {
+    # Maps ONE historian event to related parts-book entries.
+    # Part numbers (payload.job.parts / payload.parts) are looked up across the
+    # books' section data (pre-cross-referenced DB first, CSV fallback).
+    # Returns objects: Part, Book, Figure, No, Location, Qty (empty = no links).
+    # -Books limits the scan (used by tests; the UI scans every searchable book).
+    param($Event, [string[]]$Books = @())
+
+    $out = @()
+    if ($null -eq $Event) { return $out }
+
+    $wanted = @()
+    $jobParts = @()
+    try {
+        if ($Event.payload -and $Event.payload.job) { $jobParts = @($Event.payload.job.parts) }
+        elseif ($Event.payload -and $Event.payload.parts) { $jobParts = @($Event.payload.parts) }
+    } catch { }
+    foreach ($p in $jobParts) {
+        if ($null -eq $p) { continue }
+        foreach ($k in @('PartNumber','PartNo','PART NO.','StockNo','STOCK NO.','NSN')) {
+            try { $v = "$($p.$k)".Trim() } catch { $v = '' }
+            if ($v -and $wanted -notcontains $v) { $wanted += $v }
+        }
+    }
+    # Figure refs mentioned in the free text (resolved only via part matches —
+    # a bare figure number exists in many books, so it never resolves alone).
+    foreach ($txt in @("$($Event.summary)", "$($Event.detail)", "$($Event.payload.description)")) {
+        foreach ($mm in [regex]::Matches($txt, '(?i)(?:figure\s*)?(\d+)\s*-\s*(\d+)')) {
+            $r = "Figure $($mm.Groups[1].Value)-$($mm.Groups[2].Value)"
+            if ($wanted -notcontains $r) { $wanted += $r }
+        }
+    }
+    $partWanted = @($wanted | Where-Object { $_ -notmatch '^Figure \d+-\d+$' })
+    if ($partWanted.Count -eq 0) { return $out }
+
+    if (-not $script:pmHistSheetsCache) { $script:pmHistSheetsCache = @{} }
+    if (-not $script:pmHistPartIndex)  { $script:pmHistPartIndex  = @{} }
+
+    $scanBooks = if ($Books.Count -gt 0) { @($Books) } else { @(Get-SearchableBooks) }
+
+    foreach ($book in $scanBooks) {
+        # Prefer the book's own configured Volumes path so the folder resolves
+        # even when it doesn't live directly under PartsBooksDirectory.
+        $bpEntry = $null
+        if ($script:config -and $script:config.Books) { $bpEntry = $script:config.Books.PSObject.Properties["$book"] }
+        $volPath = if ($bpEntry) { "$($bpEntry.Value.VolumesToUrlCsvPath)" } else { '' }
+        $bookDir = Get-PmBookDirectory -BookName "$book" -VolumesToUrlCsvPath $volPath -PartsBooksDirectory "$($script:config.PartsBooksDirectory)"
+        if (-not $bookDir) { continue }
+        if (-not $script:pmHistSheetsCache.ContainsKey($bookDir)) {
+            try { $script:pmHistSheetsCache[$bookDir] = @(Get-PmBookSectionSheets -BookName "$book" -BookDirectory $bookDir) }
+            catch { $script:pmHistSheetsCache[$bookDir] = @() }
+        }
+        foreach ($sheet in @($script:pmHistSheetsCache[$bookDir])) {
+            $col = @{}
+            for ($c = 0; $c -lt @($sheet.Headers).Count; $c++) { $col["$(@($sheet.Headers)[$c])".ToUpperInvariant()] = $c }
+            $iPart  = $col['PART NO.']
+            $iStock = $col['STOCK NO.']
+            $iRef   = $col['REF.']
+            $iNo    = $col['NO.']
+            $iLoc   = $col['LOCATION']
+            $iQty   = $col['QTY']
+            foreach ($row in @($sheet.Rows)) {
+                $rv = @($row)
+                $part  = if ($null -ne $iPart  -and $iPart  -lt $rv.Count) { "$($rv[$iPart])".Trim() }  else { '' }
+                $stock = if ($null -ne $iStock -and $iStock -lt $rv.Count) { "$($rv[$iStock])".Trim() } else { '' }
+                $matched = $null
+                foreach ($w in $partWanted) {
+                    if ($w -and ($part -eq $w -or $stock -eq $w)) { $matched = $w; break }
+                }
+                if ($null -eq $matched) { continue }
+                $ref = if ($null -ne $iRef -and $iRef -lt $rv.Count) { "$($rv[$iRef])" } else { '' }
+                $fig = ''
+                $fm = [regex]::Match($ref, '(?i)figure\s*(\d+)\s*-\s*(\d+)')
+                if ($fm.Success) { $fig = "Figure $($fm.Groups[1].Value)-$($fm.Groups[2].Value)" }
+                $dedupe = "$book|$fig|$part|$stock"
+                if ($script:pmHistPartIndex.ContainsKey($dedupe)) { continue }
+                $script:pmHistPartIndex[$dedupe] = $true
+                $out += [pscustomobject]@{
+                    Part     = $matched
+                    Book     = "$book"
+                    Figure   = $fig
+                    No       = if ($null -ne $iNo  -and $iNo  -lt $rv.Count) { "$($rv[$iNo])" }  else { '' }
+                    Location = if ($null -ne $iLoc -and $iLoc -lt $rv.Count) { "$($rv[$iLoc])" } else { '' }
+                    Qty      = if ($null -ne $iQty -and $iQty -lt $rv.Count) { "$($rv[$iQty])" } else { '' }
+                }
+            }
+        }
+        # stop early once every wanted part has at least one hit
+        $allFound = $true
+        foreach ($w in $partWanted) {
+            $hit = $false
+            foreach ($o in $out) { if ($o.Part -eq $w) { $hit = $true; break } }
+            if (-not $hit) { $allFound = $false; break }
+        }
+        if ($allFound) { break }
+    }
+    return $out
 }
 
 function Refresh-HistorianList {
@@ -15913,6 +16159,33 @@ function Setup-HistorianSubTab {
         @{ Text = 'View Event Details'; Script = {
             param($Lv)
             if ($Lv.SelectedItems.Count -gt 0) { Show-HistorianEventDetail -Event $Lv.SelectedItems[0].Tag }
+        } },
+        @{ Text = 'Open Related Figure(s)…'; Script = {
+            param($Lv)
+            if ($Lv.SelectedItems.Count -eq 0) { return }
+            try {
+                $ctx = @(Resolve-PmHistorianContext -Event $Lv.SelectedItems[0].Tag)
+                if ($ctx.Count -eq 0) {
+                    [System.Windows.Forms.MessageBox]::Show("No parts-book references found in this event.", "Historian", "OK", "Information")
+                    return
+                }
+                $labels = @($ctx | Sort-Object Book, Figure, No | ForEach-Object {
+                    "$($_.Book) — $($_.Figure) (NO. $($_.No), loc $($_.Location), qty $($_.Qty))"
+                })
+                if ($labels.Count -eq 1) {
+                    Open-PmBookFigure -BookName $ctx[0].Book -FigureRef $ctx[0].Figure -No $ctx[0].No | Out-Null
+                } else {
+                    $pick = Show-PmFigurePicker -Title 'Open Related Figure' -Figures $labels
+                    if ($pick) {
+                        $idx = [array]::IndexOf($labels, "$(@($pick)[0])")
+                        if ($idx -ge 0) {
+                            Open-PmBookFigure -BookName $ctx[$idx].Book -FigureRef $ctx[$idx].Figure -No $ctx[$idx].No | Out-Null
+                        }
+                    }
+                }
+            } catch {
+                Write-Log "Historian figure link failed: $($_.Exception.Message)"
+            }
         } },
         @{ Text = '-' },
         @{ Text = 'Copy Summary';  Column = 5; Copy = $true },
@@ -17634,7 +17907,7 @@ function Setup-SettingsTab {
     $gEmars = New-Object System.Windows.Forms.GroupBox
     $gEmars.Text = "eMARS (PM Checklist Fetch)"
     $gEmars.Width = 720
-    $gEmars.Height = 40 + (6 * 34)
+    $gEmars.Height = 40 + (7 * 34)
     $gEmars.Padding = New-Object System.Windows.Forms.Padding(12)
     $gEmars.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $gEmars.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
@@ -17665,6 +17938,30 @@ function Setup-SettingsTab {
     $emarsFacBox.Size = New-Object System.Drawing.Size(440, 24)
     New-SettingRow -Parent $gEmars -Top 164 -LabelText "eMARS Facility ID (blank = Site ID):" -InputControl $emarsFacBox
 
+    $emarsLoginBtn = New-Object System.Windows.Forms.Button
+    $emarsLoginBtn.Text = "Paste my eMARS user & site…"
+    $emarsLoginBtn.Size = New-Object System.Drawing.Size(220, 26)
+    $emarsLoginBtn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $emarsLoginBtn.FlatAppearance.BorderSize = 0
+    $emarsLoginBtn.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $emarsLoginBtn.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $emarsLoginBtn.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $emarsLoginBtn.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $emarsLoginBtn.Add_Click({
+        # The helper reads ONLY the user's own p_user / p_site from text they
+        # paste themselves (their own signed-in page).  Nothing else is used.
+        $ident = Show-PmEmarsLoginHelper
+        if ($ident -and ($ident.User -or $ident.Site)) {
+            $c = $script:wtSettings
+            if ($ident.User) { $c.EmarsUserBox.Text = "$($ident.User)" }
+            if ($ident.Site) { $c.EmarsSiteBox.Text = "$($ident.Site)" }
+            [System.Windows.Forms.MessageBox]::Show(
+                "Captured from YOUR eMARS page:`r`n  p_user = $($ident.User)`r`n  p_site = $($ident.Site)`r`n`r`nClick 'Test eMARS Connection' to save and verify.",
+                'eMARS identity', 'OK', 'Information')
+        }
+    }.GetNewClosure())
+    New-SettingRow -Parent $gEmars -Top 198 -LabelText "From your eMARS page:" -InputControl $emarsLoginBtn
+
     $emarsTestBtn = New-Object System.Windows.Forms.Button
     $emarsTestBtn.Text = "Test eMARS Connection"
     $emarsTestBtn.Size = New-Object System.Drawing.Size(200, 26)
@@ -17674,7 +17971,7 @@ function Setup-SettingsTab {
     $emarsTestBtn.ForeColor = [System.Drawing.Color]::White
     $emarsTestBtn.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $emarsTestBtn.Cursor = [System.Windows.Forms.Cursors]::Hand
-    New-SettingRow -Parent $gEmars -Top 198 -LabelText "Connectivity check:" -InputControl $emarsTestBtn
+    New-SettingRow -Parent $gEmars -Top 232 -LabelText "Connectivity check:" -InputControl $emarsTestBtn
 
 	$emarsTestBtn.Add_Click({
 		try {
@@ -20244,6 +20541,7 @@ Show-MainForm
 Write-Log "Application closed"
 # Persist any buffered log lines (Write-Log is now batched).
 Flush-PmLog
+
 
 
 
