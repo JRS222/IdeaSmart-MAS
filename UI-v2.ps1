@@ -1922,11 +1922,10 @@ function New-Button {
     $button.Width = $Width
     $button.Height = $Height
     $button.AutoSize = $false
-    # One uniform margin for every button: horizontal spacing only.  A vertical
-    # margin makes neighbouring buttons sit at different heights when some
-    # call sites override it and others don't (that was the misaligned-toolbar
-    # symptom).
-    $button.Margin = New-Object System.Windows.Forms.Padding(0, 0, 6, 0)
+    # Uniform margin on all sides: horizontal toolbars line up (every button has
+    # the same top offset) AND vertical button columns keep a gap between rows.
+    # Mismatched per-call-site margins were what made toolbars look misaligned.
+    $button.Margin = New-Object System.Windows.Forms.Padding(6)
     $button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $button.FlatAppearance.BorderSize = 0
     $button.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Regular)
@@ -1966,9 +1965,10 @@ function New-Button {
 }
 
 # Helper: make every button in a toolbar panel line up (same height, gap and
-# centring).  Buttons built by New-Button already default to this, but call
-# sites that tweak widths/styles individually still drift — this normalises
-# them after the toolbar is populated.
+# centring).  Orientation-aware: horizontal toolbars get a right-hand gap,
+# vertical button columns get a bottom gap.  Buttons built by New-Button
+# already default to a uniform margin, but call sites that tweak sizes/styles
+# individually still drift — this normalises them after the panel is populated.
 function Set-PmToolbarButtons {
     param(
         [System.Windows.Forms.Control]$Toolbar,
@@ -1976,11 +1976,21 @@ function Set-PmToolbarButtons {
         [int]$Gap = 6
     )
     if ($null -eq $Toolbar) { return }
+    $vertical = $false
+    try {
+        if ($Toolbar -is [System.Windows.Forms.FlowLayoutPanel]) {
+            $vertical = ($Toolbar.FlowDirection -eq [System.Windows.Forms.FlowDirection]::TopDown)
+        }
+    } catch { }
     foreach ($c in @($Toolbar.Controls)) {
         if ($c -is [System.Windows.Forms.Button]) {
             $c.AutoSize = $false
             $c.Height = $ButtonHeight
-            $c.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+            if ($vertical) {
+                $c.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, $Gap)
+            } else {
+                $c.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+            }
             $c.Padding = New-Object System.Windows.Forms.Padding(0)
             $c.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
         }
@@ -2128,8 +2138,41 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
                 svg.setAttribute('height', Math.round(baseH * scale));
             } catch (e1) { }
         }
+        try { svg.style.cursor = (scale > 1.001) ? 'move' : 'default'; } catch (eCur) { }
         var lbl = document.getElementById('pmZoomVal');
         if (lbl) { lbl.innerHTML = Math.round(scale * 100) + '%'; }
+    }
+
+    // ---- click-and-drag panning while zoomed in ----
+    var panning = false, panX = 0, panY = 0;
+    function listen(el, ev, fn) {
+        if (!el) { return; }
+        if (el.addEventListener) { el.addEventListener(ev, fn, false); }
+        else { try { el['on' + ev] = fn; } catch (eL) { } }
+    }
+    if (svg) {
+        listen(svg, 'mousedown', function (ev) {
+            if (scale <= 1.001) { return; }
+            var t = (ev && ev.target) || null;
+            var tn = (t && t.tagName) ? (t.tagName + '').toLowerCase() : '';
+            if (tn === 'text' || tn === 'tspan') { return; }   // keep number clicks working
+            panning = true;
+            panX = ev.clientX; panY = ev.clientY;
+            try { document.body.style.cursor = 'move'; } catch (eP) { }
+            if (ev.preventDefault) { ev.preventDefault(); }
+        });
+        listen(document, 'mousemove', function (ev) {
+            if (!panning) { return; }
+            var dx = panX - ev.clientX, dy = panY - ev.clientY;
+            panX = ev.clientX; panY = ev.clientY;
+            try { window.scrollBy(dx, dy); } catch (eM) { }
+            if (ev.preventDefault) { ev.preventDefault(); }
+        });
+        listen(document, 'mouseup', function () {
+            if (!panning) { return; }
+            panning = false;
+            try { document.body.style.cursor = ''; } catch (eU) { }
+        });
     }
     function setZoom(z) {
         if (!svg) { return; }
@@ -2373,7 +2416,7 @@ function Test-PmFigureHtmlProcessed {
             [void]$fs.Read($buffer, 0, $tailLen)
         } finally { $fs.Dispose() }
         $tail = [System.Text.Encoding]::ASCII.GetString($buffer)
-        return ($tail -match 'pm-figure-view:3')
+        return ($tail -match 'pm-figure-view:4')
     } catch {
         return $false
     }
@@ -2413,9 +2456,9 @@ function Optimize-PmFigureHtmlFile {
         $block = New-PmFigureHighlightHtml -RawHtml '' -Items @() -Stock @()
         # marker goes AFTER the block so the cheap tail check can see it
         if ($text -match '(?is)</body>') {
-            $text = [regex]::Replace($text, '(?is)</body>', "$block`r`n<!-- pm-figure-view:3 -->`r`n</body>", 1)
+            $text = [regex]::Replace($text, '(?is)</body>', "$block`r`n<!-- pm-figure-view:4 -->`r`n</body>", 1)
         } else {
-            $text = $text + "`r`n" + $block + "`r`n<!-- pm-figure-view:3 -->"
+            $text = $text + "`r`n" + $block + "`r`n<!-- pm-figure-view:4 -->"
         }
         [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding($true)))
         return 'processed'
@@ -2441,6 +2484,129 @@ function Optimize-PmFigureFolder {
     }
     Write-Log "Optimize-PmFigureFolder: '$BookDir' processed=$($result.Processed) skipped=$($result.Skipped) failed=$($result.Failed)"
     return $result
+}
+
+function ConvertTo-PmJsonString {
+    # Minimal JSON string escaper (PS 5.1 has no native equivalent).
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    $v = [string]$Value
+    $v = $v.Replace('\', '\\').Replace('"', '\"')
+    $v = $v.Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
+    $v = [regex]::Replace($v, '[\x00-\x1F]', '')
+    return '"' + $v + '"'
+}
+
+function Write-PmBookDatabase {
+    # Builds <BookDir>\BookData.json — ONE pre-cross-referenced file per book:
+    #   Sections -> headers + rows (already joined with the Parts Room
+    #               Location/QTY), with the display name from Config.SectionMap
+    #   Figures  -> figure number -> title + section (from Volumes-to-URL.csv)
+    # Rendering therefore reads a single structured source instead of joining
+    # section CSVs, SectionNames, Volumes-to-URL and the parts-room data.
+    # JSON is written by hand: PS 5.1's ConvertTo-Json is far too slow for
+    # 50k+ row arrays.
+    param([string]$BookDir, [string]$BookName = '')
+
+    if ([string]::IsNullOrWhiteSpace($BookDir) -or -not (Test-Path $BookDir)) { return $null }
+    $combDir = Join-Path $BookDir 'CombinedSections'
+    if (-not (Test-Path $combDir)) { return $null }
+
+    $names = Get-PmBookSectionNames -BookName $BookName -BookDir $BookDir
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('{"Version":2,"Book":').Append((ConvertTo-PmJsonString $BookName))
+    [void]$sb.Append(',"GeneratedUtc":').Append((ConvertTo-PmJsonString ((Get-Date).ToUniversalTime().ToString('o'))))
+
+    # ---- sections ----
+    [void]$sb.Append(',"Sections":[')
+    $sectionFiles = @(Get-ChildItem -Path $combDir -Filter 'Section *.csv' -File -ErrorAction SilentlyContinue |
+        Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
+    $first = $true
+    foreach ($file in $sectionFiles) {
+        $rows = @()
+        try { $rows = @(Import-Csv -Path $file.FullName) } catch { Write-Log "Write-PmBookDatabase: read failed '$($file.Name)' — $($_.Exception.Message)"; continue }
+        $headers = @()
+        if ($rows.Count -gt 0) { $headers = @($rows[0].PSObject.Properties.Name) }
+        $key = $file.BaseName
+        $display = $key
+        if ($names.ContainsKey($key) -and $names[$key]) { $display = "$key - $($names[$key])" }
+        if (-not $first) { [void]$sb.Append(',') }
+        $first = $false
+        [void]$sb.Append('{"Key":').Append((ConvertTo-PmJsonString $key))
+        [void]$sb.Append(',"Name":').Append((ConvertTo-PmJsonString $display))
+        [void]$sb.Append(',"Headers":[').Append((($headers | ForEach-Object { ConvertTo-PmJsonString $_ }) -join ',')).Append(']')
+        [void]$sb.Append(',"Rows":[')
+        $firstRow = $true
+        foreach ($r in $rows) {
+            if (-not $firstRow) { [void]$sb.Append(',') }
+            $firstRow = $false
+            [void]$sb.Append('[')
+            for ($c = 0; $c -lt $headers.Count; $c++) {
+                if ($c -gt 0) { [void]$sb.Append(',') }
+                [void]$sb.Append((ConvertTo-PmJsonString "$($r.($headers[$c]))"))
+            }
+            [void]$sb.Append(']')
+        }
+        [void]$sb.Append(']}')
+    }
+    [void]$sb.Append(']')
+
+    # ---- figure index (number -> title + section) ----
+    [void]$sb.Append(',"Figures":[')
+    $volPath = Join-Path $BookDir 'Volumes-to-URL.csv'
+    $firstFig = $true
+    if (Test-Path $volPath) {
+        try {
+            foreach ($row in @(Import-Csv -Path $volPath)) {
+                $figNo = "$($row.'Figure No.')".Trim()
+                if (-not $figNo) { continue }
+                if (-not $firstFig) { [void]$sb.Append(',') }
+                $firstFig = $false
+                $secNo = "$($row.'Section No.')".Trim()
+                [void]$sb.Append('{"No":').Append((ConvertTo-PmJsonString $figNo))
+                [void]$sb.Append(',"Title":').Append((ConvertTo-PmJsonString "$($row.Name)".Trim()))
+                [void]$sb.Append(',"Section":').Append((ConvertTo-PmJsonString $(if ($secNo) { "Section $secNo" } else { '' })))
+                [void]$sb.Append('}')
+            }
+        } catch { Write-Log "Write-PmBookDatabase: volumes index read failed — $($_.Exception.Message)" }
+    }
+    [void]$sb.Append(']}')
+
+    $dbPath = Join-Path $BookDir 'BookData.json'
+    try {
+        [System.IO.File]::WriteAllText($dbPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+        Write-Log "Write-PmBookDatabase: $BookName -> $dbPath ($([Math]::Round($sb.Length / 1MB, 2)) MB, $($sectionFiles.Count) section(s))"
+        return $dbPath
+    } catch {
+        Write-Log "Write-PmBookDatabase: write failed for '$BookName' — $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Get-PmBookDatabase {
+    # Reads (and session-caches) a book's pre-cross-referenced BookData.json.
+    # Returns $null when the book has no database yet (callers fall back to the
+    # section CSVs / Volumes-to-URL).
+    param([string]$BookDir)
+
+    if ([string]::IsNullOrWhiteSpace($BookDir)) { return $null }
+    $dbPath = Join-Path $BookDir 'BookData.json'
+    if (-not (Test-Path $dbPath)) { return $null }
+    if (-not $script:pmBookDbCache) { $script:pmBookDbCache = @{} }
+    $stamp = 0
+    try { $stamp = (Get-Item $dbPath).LastWriteTimeUtc.Ticks } catch { $stamp = 0 }
+    $key = "$dbPath|$stamp"
+    if ($script:pmBookDbCache.ContainsKey($key)) { return $script:pmBookDbCache[$key] }
+    try {
+        $json = [System.IO.File]::ReadAllText($dbPath)
+        $db = $json | ConvertFrom-Json
+        $script:pmBookDbCache[$key] = $db
+        if ($script:pmBookDbCache.Count -gt 8) { $script:pmBookDbCache = @{ $key = $db } }
+        return $db
+    } catch {
+        Write-Log "Get-PmBookDatabase: parse failed for '$dbPath' — $($_.Exception.Message)"
+        return $null
+    }
 }
 
 function Find-PmBookFigureHtml {
@@ -2474,6 +2640,14 @@ function Get-PmFigureTitle {
     $m = [regex]::Match("$FigureRef", '(?i)figure\s*(\d+)\s*-\s*(\d+)')
     if (-not $m.Success) { return '' }
     $key = "$($m.Groups[1].Value)-$($m.Groups[2].Value)"
+
+    # Pre-cross-referenced database first (figure index is already in memory).
+    $db = Get-PmBookDatabase -BookDir $BookDir
+    if ($db -and $db.Figures) {
+        foreach ($f in @($db.Figures)) {
+            if ("$($f.No)" -eq $key) { return "$($f.Title)" }
+        }
+    }
 
     if (-not $script:pmFigureTitleCache) { $script:pmFigureTitleCache = @{} }
     $vol = Join-Path $BookDir 'Volumes-to-URL.csv'
@@ -2519,6 +2693,43 @@ function Get-PmFigureStockInfo {
     $m = [regex]::Match("$FigureRef", '(?i)figure\s*(\d+)\s*-\s*(\d+)')
     if (-not $m.Success -or [string]::IsNullOrWhiteSpace($BookDir)) { return $out }
     $figKey = "Figure $($m.Groups[1].Value)-$($m.Groups[2].Value)"
+    $secKey = "Section $($m.Groups[1].Value)"
+
+    # Pre-cross-referenced database first: rows already carry Location/QTY.
+    $db = Get-PmBookDatabase -BookDir $BookDir
+    if ($db -and $db.Sections) {
+        foreach ($sec in @($db.Sections)) {
+            if ("$($sec.Key)" -ne $secKey) { continue }
+            $headers = @($sec.Headers)
+            $ix = @{}
+            for ($c = 0; $c -lt $headers.Count; $c++) { $ix["$($headers[$c])".ToUpperInvariant()] = $c }
+            $iRef   = $ix['REF.']
+            $iNo    = $ix['NO.']
+            $iStock = $ix['STOCK NO.']
+            $iPart  = $ix['PART NO.']
+            $iLoc   = $ix['LOCATION']
+            $iQty   = $ix['QTY']
+            $seenDb = @{}
+            foreach ($r in @($sec.Rows)) {
+                $rv = @($r)
+                $ref = if ($null -ne $iRef -and $iRef -lt $rv.Count) { "$($rv[$iRef])" } else { '' }
+                if ($ref -and $ref -notmatch [regex]::Escape($figKey)) { continue }
+                $no = if ($null -ne $iNo -and $iNo -lt $rv.Count) { "$($rv[$iNo])".Trim() } else { '' }
+                if (-not $no) { continue }
+                $stock = if ($null -ne $iStock -and $iStock -lt $rv.Count) { "$($rv[$iStock])".Trim() } else { '' }
+                $part  = if ($null -ne $iPart  -and $iPart  -lt $rv.Count) { "$($rv[$iPart])".Trim() } else { '' }
+                $loc   = if ($null -ne $iLoc   -and $iLoc   -lt $rv.Count) { "$($rv[$iLoc])".Trim() } else { '' }
+                $qty   = if ($null -ne $iQty   -and $iQty   -lt $rv.Count) { "$($rv[$iQty])".Trim() } else { '' }
+                if (-not $loc -and -not $qty) { continue }
+                $dk = "$no|$stock|$part"
+                if ($seenDb.ContainsKey($dk)) { continue }
+                $seenDb[$dk] = $true
+                $out += [pscustomobject]@{ no = $no; stock = $stock; part = $part; loc = $loc; qty = $qty }
+            }
+            return $out
+        }
+    }
+
     $secFile = Join-Path $BookDir ("CombinedSections\Section {0}.csv" -f $m.Groups[1].Value)
     if (-not (Test-Path $secFile)) { return $out }
 
@@ -3146,6 +3357,34 @@ function Get-PmBookSectionSheets {
     $files = @(Get-ChildItem -Path $dir -Filter 'Section *.csv' -File |
         Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
 
+    # Pre-cross-referenced database first: one JSON per book already carries the
+    # section display names AND the joined Location/QTY, so rendering needs no
+    # CSV read and no parts-room lookup.
+    $db = Get-PmBookDatabase -BookDir $bookDir
+    if ($db -and $db.Sections) {
+        foreach ($sec in @($db.Sections)) {
+            $headers = [string[]]@($sec.Headers)
+            $rows = New-Object System.Collections.Generic.List[object[]]
+            if ($sec.Rows) {
+                foreach ($r in @($sec.Rows)) {
+                    $rv = @($r)
+                    $vals = New-Object object[] $headers.Count
+                    for ($c = 0; $c -lt $headers.Count; $c++) {
+                        $vals[$c] = if ($c -lt $rv.Count) { "$($rv[$c])" } else { '' }
+                    }
+                    $rows.Add($vals)
+                }
+            }
+            [void]$sheets.Add([pscustomobject]@{
+                Name    = "$($sec.Name)"
+                Headers = $(if ($headers.Count -gt 0) { $headers } else { @('(malformed)') })
+                Rows    = $rows
+                Empty   = ($rows.Count -eq 0)
+            })
+        }
+        if ($sheets.Count -gt 0) { return $sheets.ToArray() }
+    }
+
     # Section display names come from config (SectionMap, written at download
     # time) or the legacy SectionNames.txt — see Get-PmBookSectionNames.
     # Viewer tabs show "Section 3 - <name>".
@@ -3343,10 +3582,10 @@ function Show-PmBookTableViewer {
             $converted = 0; $skipped = 0; $failed = 0
             if (Test-Path $hdir) {
                 foreach ($fh in @(Get-ChildItem $hdir -Filter '*.html' -File)) {
-                    $csv = [System.IO.Path]::ChangeExtension($fh.FullName, '.csv')
                     try {
-                        Optimize-PmFigureHtmlFile -Path $fh.FullName | Out-Null
-                        Convert-HtmlFigureToCsv -HtmlPath $fh.FullName -CsvPath $csv | Out-Null
+                        # Re-embed the view block; the merged data is rebuilt
+                        # from the HTML itself (no per-figure CSV any more).
+                        Optimize-PmFigureHtmlFile -Path $fh.FullName -Force | Out-Null
                         $converted++
                     } catch {
                         # Drawing-only pages (SVG, no parts table) legitimately
@@ -3358,6 +3597,8 @@ function Show-PmBookTableViewer {
             $prCsv = Get-ChildItem -Path $script:config.PartsRoomDirectory -Filter '*.csv' -File -ErrorAction SilentlyContinue |
                      Select-Object -First 1 -ExpandProperty FullName
             $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $prCsv -PartsBookName (Sanitize-BookFolderName $BookName)
+            # refresh the pre-cross-referenced database for this book
+            Write-PmBookDatabase -BookDir $bookDir -BookName $BookName | Out-Null
 
             # One-time migration: persist section names into Config.json so
             # the legacy SectionNames.txt file is no longer needed.
@@ -3380,9 +3621,9 @@ function Show-PmBookTableViewer {
                 Add-PmSheetTabs -Tabs $tabs -Sheets $fresh -StatusLabel $status -GridDecorator $gridDecorator
                 Update-PmSectionSelector -Combo $cmbSection -Sheets $fresh
             }
-            Write-Log "Book rebuild: $BookName — figures converted=$converted failed=$failed, sections=$($fresh.Count)"
+            Write-Log "Book rebuild: $BookName — pages refreshed=$converted failed=$failed, sections=$($fresh.Count)"
             [System.Windows.Forms.MessageBox]::Show(
-                "Rebuilt from the downloaded HTML:`r`n`r`nFigures converted: $converted`r`nPages without a parts table: $failed`r`nSections: $($fresh.Count)",
+                "Rebuilt from the downloaded HTML:`r`n`r`nFigure pages refreshed: $converted`r`nPages without a parts table: $failed`r`nSections: $($fresh.Count)",
                 "Rebuild Book", "OK", "Information")
         } catch {
             Write-Log "Book rebuild failed for $($BookName): $($_.Exception.Message)"
@@ -4580,10 +4821,124 @@ function Create-ExcelFromCsv {
 }
 
 # ============================================================
-# Parts Book figure → CSV
+# Parts Book figure → parts-table rows (in memory)
 # ============================================================
+# The figure HTML is the SOURCE OF TRUTH.  These helpers parse a page's parts
+# table straight into objects, so the merge no longer needs per-figure CSV
+# files (the old "Convert-HtmlFigureToCsv" step).  CSVs are still produced on
+# demand for Excel export / debugging via Convert-HtmlFigureToCsv.
+
+function ConvertFrom-PmFigureCellHtml {
+    # One table cell's HTML -> plain cell text.
+    # Line/block boundaries become " | " so a REF. cell listing several figures
+    # reads "Figure 18-1 | Figure 18-2" instead of running together.
+    param([string]$CellHtml)
+    $text = "$CellHtml"
+    $text = [regex]::Replace($text, '(?is)<br\s*/?>', ' | ')
+    $text = [regex]::Replace($text, '(?is)</(?:div|p|li|tr|td|th|h[1-6])\s*>', ' | ')
+    $text = [regex]::Replace($text, '(?is)<[^>]+>', '')
+    $text = $text -replace '&nbsp;', ' '
+    $text = $text -replace '&amp;',  '&'
+    $text = $text -replace '&lt;',   '<'
+    $text = $text -replace '&gt;',   '>'
+    $text = $text -replace '&quot;', '"'
+    $text = $text -replace '&#39;',  "'"
+    $text = ($text -replace '\s+', ' ').Trim()
+    $text = $text -replace '(\s*\|\s*)+', ' | '
+    $text = $text -replace '^[\s|]+|[\s|]+$', ''
+    $cut = $text.IndexOf('<')
+    if ($cut -ge 0) { $text = $text.Substring(0, $cut).Trim() }
+    return $text
+}
+
+function Get-PmFigurePartsTableHtml {
+    # Locates and cleans the inner HTML of a figure page's parts table.
+    # Strips <script>/<style> (the embedded view block is not data) and drops
+    # TOTALS rows (their markup used to leak into neighbouring cells).
+    param([string]$HtmlContent, [string]$HtmlPath = '')
+
+    if ([string]::IsNullOrWhiteSpace($HtmlContent)) { return $null }
+    $content = [regex]::Replace($HtmlContent, '(?is)<script[^>]*>.*?</script>', ' ')
+    $content = [regex]::Replace($content, '(?is)<style[^>]*>.*?</style>', ' ')
+
+    # Classic markup: <TABLE BORDER="1" COLS="5" BORDERCOLOR="#808080">
+    $patterns = @(
+        '(?is)<table[^>]*border\s*=\s*"?#?1"?[^>]*cols\s*=\s*"?#?5"?[^>]*bordercolor\s*=\s*"?#?808080"?[^>]*>(.*?)</table>',
+        '(?is)<table[^>]*bordercolor\s*=\s*"?#?808080"?[^>]*cols\s*=\s*"?#?5"?[^>]*>(.*?)</table>',
+        '(?is)<table[^>]*cols\s*=\s*"?#?5"?[^>]*>(.*?)</table>'
+    )
+    $tableHtml = $null
+    foreach ($p in $patterns) {
+        $m = [regex]::Match($content, $p)
+        if ($m.Success) { $tableHtml = $m.Groups[1].Value; break }
+    }
+    if ($null -eq $tableHtml) {
+        # Fallback: the table whose rows carry the most cells (>=5 per row),
+        # so differently-marked-up volumes still parse.
+        $bestCells = $null
+        $bestRows  = 0
+        foreach ($tm in [regex]::Matches($content, '(?is)<table\b[^>]*>(.*?)</table>')) {
+            $body = $tm.Groups[1].Value
+            $goodRows = 0
+            foreach ($rm in [regex]::Matches($body, '(?is)<tr[^>]*>(.*?)</tr>')) {
+                $cells = [regex]::Matches($rm.Groups[1].Value, '(?is)<(td|th)\b[^>]*>')
+                if ($cells.Count -ge 5) { $goodRows++ }
+            }
+            if ($goodRows -gt $bestRows) { $bestRows = $goodRows; $bestCells = $body }
+        }
+        if ($null -ne $bestCells -and $bestRows -ge 1) { $tableHtml = $bestCells }
+    }
+    if ($null -eq $tableHtml) { return $null }
+    $tableHtml = [regex]::Replace($tableHtml, '(?is)<tr[^>]*class\s*=\s*"?[^">]*TOTALS[^">]*"?[^>]*>.*?</tr>', '')
+    return $tableHtml
+}
+
+function ConvertFrom-PmFigurePartsTableHtml {
+    # Table HTML -> row objects with the standard six columns.
+    param([string]$TableHtml, [string]$HtmlPath = '')
+
+    $rows = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrWhiteSpace($TableHtml)) { return $rows }
+    $headers = @('NO.','PART DESCRIPTION','REF.','STOCK NO.','PART NO.','CAGE')
+    $rowMatches = [regex]::Matches($TableHtml, '(?is)<tr[^>]*>(.*?)</tr>')
+    # Skip the two header rows, same as the original converter.
+    for ($r = 2; $r -lt $rowMatches.Count; $r++) {
+        $cellMatches = [regex]::Matches($rowMatches[$r].Groups[1].Value, '(?is)<(?:td|th)\b[^>]*>(.*?)</(?:td|th)>')
+        if ($cellMatches.Count -eq 0) { continue }
+        $values = New-Object System.Collections.ArrayList
+        foreach ($cm in $cellMatches) { [void]$values.Add((ConvertFrom-PmFigureCellHtml $cm.Groups[1].Value)) }
+        $allEmpty = $true
+        foreach ($v in $values) { if ("$v" -ne '') { $allEmpty = $false; break } }
+        if ($allEmpty) { continue }
+        $obj = [ordered]@{}
+        for ($c = 0; $c -lt $headers.Count; $c++) {
+            $obj[$headers[$c]] = if ($c -lt $values.Count) { "$($values[$c])" } else { '' }
+        }
+        [void]$rows.Add([pscustomobject]$obj)
+    }
+    return $rows
+}
+
+function Get-PmFigureTableRows {
+    # In-memory parse of one figure page (HTML) -> row objects.
+    # Throws when the page has no parts table (drawing-only pages).
+    param(
+        [string]$HtmlPath,
+        [string]$HtmlContent = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($HtmlContent)) {
+        if (-not (Test-Path $HtmlPath)) { throw "HTML file not found: $HtmlPath" }
+        $HtmlContent = Get-Content -Path $HtmlPath -Raw -ErrorAction Stop
+    }
+    if ([string]::IsNullOrWhiteSpace($HtmlContent)) { throw "Empty HTML: $HtmlPath" }
+    $tableHtml = Get-PmFigurePartsTableHtml -HtmlContent $HtmlContent -HtmlPath $HtmlPath
+    if ($null -eq $tableHtml) { throw "Data table not found in $HtmlPath" }
+    return (ConvertFrom-PmFigurePartsTableHtml -TableHtml $tableHtml -HtmlPath $HtmlPath)
+}
 
 function Convert-HtmlFigureToCsv {
+    # Optional artifact writer (Excel export / debugging / tests).  The merge
+    # itself parses HTML directly — no per-figure CSV files are required.
     param(
         [string]$HtmlPath,
         [string]$CsvPath = $null
@@ -4594,85 +4949,16 @@ function Convert-HtmlFigureToCsv {
         $CsvPath = [System.IO.Path]::ChangeExtension($HtmlPath, '.csv')
     }
 
-    $htmlContent = Get-Content -Path $HtmlPath -Raw -ErrorAction Stop
-    if ([string]::IsNullOrWhiteSpace($htmlContent)) { throw "Empty HTML: $HtmlPath" }
-
-    # Locate the parts table. It is <TABLE BORDER="1" COLS="5" BORDERCOLOR="#808080">.
-    # Attribute order isn't guaranteed; try plausible variations.
-    $patterns = @(
-        '(?is)<table[^>]*border\s*=\s*"?#?1"?[^>]*cols\s*=\s*"?#?5"?[^>]*bordercolor\s*=\s*"?#?808080"?[^>]*>(.*?)</table>',
-        '(?is)<table[^>]*bordercolor\s*=\s*"?#?808080"?[^>]*cols\s*=\s*"?#?5"?[^>]*>(.*?)</table>',
-        '(?is)<table[^>]*cols\s*=\s*"?#?5"?[^>]*>(.*?)</table>'
-    )
-
-    $tableHtml = $null
-    foreach ($p in $patterns) {
-        $m = [regex]::Match($htmlContent, $p)
-        if ($m.Success) { $tableHtml = $m.Groups[1].Value; break }
-    }
-    if ($null -eq $tableHtml) {
-        # Fallback for pages whose table attributes differ from the classic
-        # "<TABLE BORDER=1 ... COLS=5 ... bordercolor=808080>" form: pick the
-        # table whose rows carry the most cells (>=5 per row, counting both
-        # <td> and <th>), so differently-marked-up volumes still convert.
-        $bestCells = $null
-        $bestRows  = 0
-        foreach ($tm in [regex]::Matches($htmlContent, '(?is)<table\b[^>]*>(.*?)</table>')) {
-            $body = $tm.Groups[1].Value
-            $rowHits = [regex]::Matches($body, '(?is)<tr[^>]*>(.*?)</tr>')
-            $goodRows = 0
-            foreach ($rm in $rowHits) {
-                $cells = [regex]::Matches($rm.Groups[1].Value, '(?is)<(td|th)\b[^>]*>')
-                if ($cells.Count -ge 5) { $goodRows++ }
-            }
-            if ($goodRows -gt $bestRows) { $bestRows = $goodRows; $bestCells = $body }
-        }
-        if ($null -ne $bestCells -and $bestRows -ge 1) { $tableHtml = $bestCells }
-    }
-    if ($null -eq $tableHtml) { throw "Data table not found in $HtmlPath" }
-
-    $rowMatches = [regex]::Matches($tableHtml, '(?is)<tr[^>]*>(.*?)</tr>')
-    if ($rowMatches.Count -le 2) { throw "Data table has no data rows in $HtmlPath" }
+    $rows = @(Get-PmFigureTableRows -HtmlPath $HtmlPath)
+    if ($rows.Count -eq 0) { throw "Data table has no data rows in $HtmlPath" }
 
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add('"NO.","PART DESCRIPTION","REF.","STOCK NO.","PART NO.","CAGE"')
-
-    $written = 0
-    # Skip rows 0 and 1 (two header rows), same as the old script.
-    for ($r = 2; $r -lt $rowMatches.Count; $r++) {
-        $rowHtml     = $rowMatches[$r].Groups[1].Value
-        # Cells may be <td> or <th> depending on the page's markup.
-        $cellMatches = [regex]::Matches($rowHtml, '(?is)<(?:td|th)\b[^>]*>(.*?)</(?:td|th)>')
-        if ($cellMatches.Count -eq 0) { continue }
-
-        $cleanCells = @()
-        foreach ($cm in $cellMatches) {
-            $text = $cm.Groups[1].Value
-            # Line / block boundaries become a visible separator BEFORE tags
-            # are stripped, otherwise a multi-value cell (the REF. cell of a
-            # part that appears in several figures) runs together as
-            # "See Figure 18-1Figure 18-2Figure 18-3".  The merge and the book
-            # view expect "Figure 18-1 | Figure 18-2".
-            $text = [regex]::Replace($text, '(?is)<br\s*/?>', ' | ')
-            $text = [regex]::Replace($text, '(?is)</(?:div|p|li|tr|td|th|h[1-6])\s*>', ' | ')
-            $text = [regex]::Replace($text, '(?is)<[^>]+>', '')
-            $text = $text -replace '&nbsp;', ' '
-            $text = $text -replace '&amp;',  '&'
-            $text = $text -replace '&lt;',   '<'
-            $text = $text -replace '&gt;',   '>'
-            $text = $text -replace '&quot;', '"'
-            $text = $text -replace '&#39;',  "'"
-            $text = ($text -replace '\s+', ' ').Trim()
-            # collapse "/ | / | /" runs and trim stray separators
-            $text = $text -replace '(\s*\|\s*)+', ' | '
-            $text = $text -replace '^[\s|]+|[\s|]+$', ''
-            $cleanCells += '"' + ($text -replace '"', '""') + '"'
+    foreach ($row in $rows) {
+        $cells = foreach ($col in @('NO.','PART DESCRIPTION','REF.','STOCK NO.','PART NO.','CAGE')) {
+            '"' + (("$($row.$col)") -replace '"', '""') + '"'
         }
-
-        if (($cleanCells -join '') -ne '""""""""""') {
-            $lines.Add($cleanCells -join ',')
-            $written++
-        }
+        $lines.Add(($cells -join ','))
     }
 
     $csvDir = Split-Path -Path $CsvPath -Parent
@@ -4684,8 +4970,8 @@ function Convert-HtmlFigureToCsv {
     [System.IO.File]::WriteAllLines(
         $CsvPath, $lines, (New-Object System.Text.UTF8Encoding($false)))
 
-    Write-Log "Convert-HtmlFigureToCsv: $written row(s) -> $CsvPath"
-    return $written
+    Write-Log "Convert-HtmlFigureToCsv: $($rows.Count) row(s) -> $CsvPath"
+    return $rows.Count
 }
 
 function Convert-FigureFolderToCsv {
@@ -5087,11 +5373,16 @@ function ConvertFrom-PartsBookTree {
             }
         }
 
-        $sectionNames | Out-File -FilePath $sectionNamesPath -Encoding UTF8
+        # Section names now live in Config.json (SectionMap) — no text file.
+        $sectionMap = [ordered]@{}
+        foreach ($sec in $sectionData) {
+            if ("$($sec.Name)" -and "$($sec.Number)") { $sectionMap["Section $($sec.Number)"] = "$($sec.Name)".Trim() }
+        }
 
         return [PSCustomObject]@{
             VolumesToUrlPath = $volumesToUrlPath
-            SectionNamesPath = $sectionNamesPath
+            SectionNamesPath = ''
+            SectionMap       = $sectionMap
             FigureCount      = $figCount
             MsBookNo         = $msBookNo
             Volume           = $volume
@@ -5132,7 +5423,6 @@ function ConvertFrom-PartsBookTreeFallback {
         $sectionNo = $sec.Number
         $secText   = $sec.Text -replace '^Section \d+\s+', ''
         $sectionNames += "Section $sectionNo $secText"
-
         $figRx = '<li[^>]*figno="' + $sectionNo + '-(\d+)"[^>]*><span\s+class="go_fig">(.*?)</span>'
         $figMatches = [regex]::Matches($HtmlContent, $figRx)
         $figMatches = @($figMatches | Sort-Object -Property @{ Expression = { [int]$_.Groups[1].Value } })
@@ -5147,11 +5437,17 @@ function ConvertFrom-PartsBookTreeFallback {
         }
     }
 
-    $sectionNames | Out-File -FilePath $sectionNamesPath -Encoding UTF8
+    # Section names travel in Config.json now (SectionMap) — no text file.
+    $sectionMap = [ordered]@{}
+    foreach ($sec in $parsed) {
+        $secText = $sec.Text -replace '^Section \d+\s+', ''
+        $sectionMap["Section $($sec.Number)"] = "$secText".Trim()
+    }
 
     return [PSCustomObject]@{
         VolumesToUrlPath = $volumesToUrlPath
-        SectionNamesPath = $sectionNamesPath
+        SectionNamesPath = ''
+        SectionMap       = $sectionMap
         FigureCount      = $figCount
         MsBookNo         = $msBookNo
         Volume           = $volume
@@ -5308,10 +5604,9 @@ function Export-PartsBookFigures {
             $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30
             if ($resp.StatusCode -eq 200) {
                 Set-Content -Path $htmlPath -Value $resp.Content -Encoding UTF8
-                # Build-time processing (encoding + static view block) so
-                # opening the figure later costs no page rebuilding.
+                # Build-time processing (encoding cleanup + static view block).
+                # No figure CSV is produced: the merge parses the HTML directly.
                 Optimize-PmFigureHtmlFile -Path $htmlPath | Out-Null
-                Convert-HtmlFigureToCsv -HtmlPath $htmlPath | Out-Null
             }
         } catch {
             Write-Log "Export-PartsBookFigures: failed $figno : $($_.Exception.Message)"
@@ -5333,8 +5628,18 @@ function Merge-PartsBookSections {
     $combinedDir = Join-Path $SourceDir "CombinedSections"
     if (-not (Test-Path $combinedDir)) { New-Item -ItemType Directory -Path $combinedDir -Force | Out-Null }
 
-    $csvFiles = @(Get-ChildItem -Path (Join-Path $SourceDir "HTML and CSV Files") -Filter "Figure *.csv" -ErrorAction SilentlyContinue)
-    Write-Log "Merge: found $($csvFiles.Count) figure CSV(s) to combine"
+    # The figure HTML is the source of truth: parse it directly.  A folder that
+    # still has CSV-only figures (legacy) mixes both — prefer the page, fall
+    # back to the CSV — so nothing is lost while older books migrate.
+    $byBase = @{}
+    foreach ($f in @(Get-ChildItem -Path (Join-Path $SourceDir "HTML and CSV Files") -Filter "Figure *.html" -File -ErrorAction SilentlyContinue)) {
+        $byBase[$f.BaseName] = $f
+    }
+    foreach ($f in @(Get-ChildItem -Path (Join-Path $SourceDir "HTML and CSV Files") -Filter "Figure *.csv" -File -ErrorAction SilentlyContinue)) {
+        if (-not $byBase.ContainsKey($f.BaseName)) { $byBase[$f.BaseName] = $f }
+    }
+    $csvFiles = @($byBase.Values | Sort-Object -Property BaseName)
+    Write-Log "Merge: found $($csvFiles.Count) figure page(s) to combine"
 
     # Numeric ascending group sort (Section 2, 3, ..., 9, 10, ..., 20)
     $groups = @(
@@ -5414,7 +5719,17 @@ function Merge-PartsBookSections {
         })
 
         foreach ($file in $orderedFiles) {
-            try { $csvContent = @(Import-Csv -Path $file.FullName) } catch { continue }
+            try {
+                if ($file.Extension -ieq '.html') {
+                    $csvContent = @(Get-PmFigureTableRows -HtmlPath $file.FullName)
+                } else {
+                    $csvContent = @(Import-Csv -Path $file.FullName)
+                }
+            } catch {
+                # Drawing-only pages have no parts table — that is not an error.
+                Write-Log "Merge: skipping $($file.Name) — $($_.Exception.Message)"
+                continue
+            }
             if ($csvContent.Count -eq 0) { continue }
 
             if (-not $csvContent[0].PSObject.Properties['Location']) {
@@ -5426,7 +5741,7 @@ function Merge-PartsBookSections {
 
             foreach ($row in $csvContent) {
                 if ($row.'STOCK NO.' -eq "" -and $row.'PART NO.' -eq "" -and $row.'CAGE' -eq "" -and $row.'Location' -eq "") { continue }
-                if (-not $row.'REF.') { $row.'REF.' = $file.Name }
+                if (-not $row.'REF.') { $row.'REF.' = "Figure $($file.BaseName -replace '^Figure\s+', '')" }
 
                 if ($siteData) {
                     $stockNo = "$($row.'STOCK NO.')"
@@ -5438,8 +5753,8 @@ function Merge-PartsBookSections {
                     }
                     if ($matchIdx -ge 0) {
                         $match = $siteData[$matchIdx]
-                        $row.'Location' = $match.'Location'
-                        $row.'QTY'      = $match.'QTY'
+                        $row.'Location' = Format-PmCellText $match.'Location'
+                        $row.'QTY'      = Format-PmCellText $match.'QTY'
                         $figRef = "Figure " + ($row.'REF.' -replace '^Figure\s+', '' -replace '\.csv$', '')
                         $existing = "$($siteData[$matchIdx].$bookCol)"
                         if ([string]::IsNullOrEmpty($existing)) { $siteData[$matchIdx].$bookCol = $figRef }
@@ -5457,8 +5772,8 @@ function Merge-PartsBookSections {
                                 $siteData[$oemIdx].'Changed Part (NSN)' = $prev
                                 $siteData[$oemIdx].'Part (NSN)' = $stockNo
                             }
-                            $row.'Location' = $siteData[$oemIdx].'Location'
-                            $row.'QTY'      = $siteData[$oemIdx].'QTY'
+                            $row.'Location' = Format-PmCellText $siteData[$oemIdx].'Location'
+                            $row.'QTY'      = Format-PmCellText $siteData[$oemIdx].'QTY'
                             $figRef = "Figure " + ($row.'REF.' -replace '^Figure\s+', '' -replace '\.csv$', '')
                             $existing = "$($siteData[$oemIdx].$bookCol)"
                             if ([string]::IsNullOrEmpty($existing)) { $siteData[$oemIdx].$bookCol = $figRef }
@@ -5947,8 +6262,8 @@ function Show-PartsBookCreatorDialog {
                 # time) so readers never need the SectionNames.txt file.
                 $newBooks[(Get-BookKey $bookName)] = @{
                     VolumesToUrlCsvPath = $tree.VolumesToUrlPath
-                    SectionNamesCsvPath = $tree.SectionNamesPath
-                    SectionMap          = (New-PmSectionMapFromNamesFile -Path $tree.SectionNamesPath)
+                    SectionNamesCsvPath = ''
+                    SectionMap          = $tree.SectionMap
                 }
 
                 # ---- 2. figures (per-figure failures are logged inside) ----
@@ -5964,6 +6279,8 @@ function Show-PartsBookCreatorDialog {
                 $combined = $null
                 try {
                     $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $partsRoomCsv -PartsBookName $safeName -ProgressHandle $progress
+                # pre-cross-referenced database (sections + figure index)
+                try { Write-PmBookDatabase -BookDir $bookDir -BookName $bookName | Out-Null } catch { Write-Log "Parts Book Creator: $bookName database write skipped — $($_.Exception.Message)" }
                 } catch {
                     $failures += "$bookName — merge: $($_.Exception.Message)"
                     Write-Log "Parts Book Creator: $bookName merge failed — $($_.Exception.Message)"
@@ -5978,8 +6295,10 @@ function Show-PartsBookCreatorDialog {
                         $lastExcelPath = $excelPath
                         try {
                             $sectionMap = @{}
-                            foreach ($line in (Get-Content -Path $tree.SectionNamesPath)) {
-                                if ($line -match '^(Section \d+) (.+)$') { $sectionMap[$matches[1]] = $line }
+                            if ($tree.SectionMap) {
+                                foreach ($smKey in @($tree.SectionMap.Keys)) {
+                                    $sectionMap["$smKey"] = "$smKey $($tree.SectionMap[$smKey])"
+                                }
                             }
                             Rename-PartsBookWorksheets -ExcelFilePath $excelPath -SectionNameMap $sectionMap
                         } catch {
@@ -6155,6 +6474,22 @@ function Update-SinglePartsRoomFromUrl {
     return $result
 }
 
+function Format-PmCellText {
+    # Cleans a value scraped from an eMARS/eDAC HTML table cell:
+    #  - strips any leftover markup tags,
+    #  - cuts at a stray '<' (a malformed TOTALS row used to leak
+    #    "<TR class=""TOTALS""" into the Location column of the Parts Room CSV),
+    #  - collapses whitespace / newlines so one record stays on one CSV line.
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $t = [string]$Text
+    $t = [regex]::Replace($t, '(?is)<[^>]*>', ' ')
+    $cut = $t.IndexOf('<')
+    if ($cut -ge 0) { $t = $t.Substring(0, $cut) }
+    $t = $t -replace '\s+', ' '
+    return $t.Trim()
+}
+
 function Parse-HTMLToCSV {
     param(
         [string]$htmlFilePath,
@@ -6210,6 +6545,16 @@ function Parse-HTMLToCSV {
                     $oem3 = if ($oems.Count -gt 2 -and $oems[2]) { ($oems[2] -split ' ', 2)[1].Trim() -replace '</TD>' } else { "" }
 
                     $location = if ($cells[6]) { ($cells[6] -replace '>|</TD>|</TR>').Trim() } else { "" }
+
+                    # Scraper cleanup: never let markup or line breaks reach the CSV.
+                    $partNSN     = Format-PmCellText $partNSN
+                    $description = Format-PmCellText $description
+                    $location    = Format-PmCellText $location
+                    $oem1        = Format-PmCellText $oem1
+                    $oem2        = Format-PmCellText $oem2
+                    $oem3        = Format-PmCellText $oem3
+                    $qty         = Format-PmCellText $qty
+                    $usage       = Format-PmCellText $usage
 
                     [void]$parsedData.Add([PSCustomObject]@{
                         "Part (NSN)" = $partNSN
@@ -19046,6 +19391,13 @@ function Update-PartsRoom {
                     $qtyText = try { $cells.item(2).innerText } catch { "0" }
                     $usageText = try { $cells.item(3).innerText } catch { "0" }
                     $location = try { $cells.item(5).innerText.Trim() } catch { "" }
+
+                    # Scraper cleanup: no markup / newlines in the CSV values.
+                    $partNSN     = Format-PmCellText $partNSN
+                    $description = Format-PmCellText $description
+                    $location    = Format-PmCellText $location
+                    $qtyText     = Format-PmCellText $qtyText
+                    $usageText   = Format-PmCellText $usageText
                     
                     # Use regex to extract digits only
                     $qty = [int]($qtyText -replace '[^\d]', '')
@@ -19892,6 +20244,13 @@ Show-MainForm
 Write-Log "Application closed"
 # Persist any buffered log lines (Write-Log is now batched).
 Flush-PmLog
+
+
+
+
+
+
+
 
 
 
