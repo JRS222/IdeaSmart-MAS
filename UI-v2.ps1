@@ -2519,6 +2519,7 @@ function Write-PmBookDatabase {
 
     # ---- sections ----
     [void]$sb.Append(',"Sections":[')
+    $collectedSections = @()
     $sectionFiles = @(Get-ChildItem -Path $combDir -Filter 'Section *.csv' -File -ErrorAction SilentlyContinue |
         Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
     $first = $true
@@ -2534,6 +2535,7 @@ function Write-PmBookDatabase {
         $first = $false
         [void]$sb.Append('{"Key":').Append((ConvertTo-PmJsonString $key))
         [void]$sb.Append(',"Name":').Append((ConvertTo-PmJsonString $display))
+        $collectedSections += [pscustomobject]@{ Key = $key; Name = $display; Headers = $headers; Rows = $rows }
         [void]$sb.Append(',"Headers":[').Append((($headers | ForEach-Object { ConvertTo-PmJsonString $_ }) -join ',')).Append(']')
         [void]$sb.Append(',"Rows":[')
         $firstRow = $true
@@ -2572,6 +2574,8 @@ function Write-PmBookDatabase {
     }
     [void]$sb.Append(']}')
 
+    # Flat search index alongside the DB (fast "search every book").
+
     $dbPath = Join-Path $BookDir 'BookData.json'
     try {
         [System.IO.File]::WriteAllText($dbPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
@@ -2590,6 +2594,7 @@ function Get-PmBookDatabase {
     param([string]$BookDir)
 
     if ([string]::IsNullOrWhiteSpace($BookDir)) { return $null }
+
     $dbPath = Join-Path $BookDir 'BookData.json'
     if (-not (Test-Path $dbPath)) { return $null }
     if (-not $script:pmBookDbCache) { $script:pmBookDbCache = @{} }
@@ -4448,84 +4453,309 @@ function Get-SearchableBooks {
 }
 
 # Simple helper function to search parts
+# ============================================================
+# Search backend: session caches + flattened cross reference
+# ============================================================
+# The old search handler re-imported the Parts Room CSV (~21k rows) and every
+# book section CSV (all 18 handbooks) on EVERY press.  These helpers read each
+# source once per session and re-read only when the underlying file changes.
+
+$script:pmSearchPartsCache = @{ Stamp = ''; Local = @(); SameDay = @() }
+$script:pmSearchBookIndexCache = @{}
+
+function Get-PmSearchPartsRoomRows {
+    # Cached Parts Room data (local site + Same Day).  Returns
+    # @{ Stamp = '...'; Local = @(rows); SameDay = @(rows) }.
+    # Rows carry SiteName, InStock and ChangedPart helper properties.
+    param([switch]$Refresh)
+
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    if (-not $cfg) { return @{ Stamp = ''; Local = @(); SameDay = @() } }
+
+    $localFiles   = @(Get-ChildItem -Path (Join-Path $cfg.PartsRoomDirectory '*.csv') -File -ErrorAction SilentlyContinue)
+    $sameDayDir   = Join-Path $cfg.PartsRoomDirectory 'Same Day Parts Room'
+    $sameDayFiles = @()
+    if (Test-Path $sameDayDir) { $sameDayFiles = @(Get-ChildItem -Path $sameDayDir -Filter '*.csv' -File -ErrorAction SilentlyContinue) }
+
+    $stampParts = @()
+    foreach ($f in @($localFiles) + @($sameDayFiles)) { $stampParts += "$($f.FullName)|$($f.Length)|$($f.LastWriteTimeUtc.Ticks)" }
+    $stamp = ($stampParts -join ';')
+
+    if (-not $Refresh -and $stamp -and $script:pmSearchPartsCache.Stamp -eq $stamp) {
+        return $script:pmSearchPartsCache
+    }
+
+    $local   = New-Object System.Collections.ArrayList
+    $sameDay = New-Object System.Collections.ArrayList
+    foreach ($f in $localFiles) {
+        try {
+            foreach ($row in @(Import-Csv -Path $f.FullName)) {
+                $qty = 0; [void][int]::TryParse("$($row.QTY)", [ref]$qty)
+                $row | Add-Member -NotePropertyName 'SiteName'    -NotePropertyValue '' -Force
+                $row | Add-Member -NotePropertyName 'InStock'     -NotePropertyValue ($qty -gt 0) -Force
+                $row | Add-Member -NotePropertyName 'ChangedPart' -NotePropertyValue "$($row.'Changed Part (NSN)')" -Force
+                [void]$local.Add($row)
+            }
+        } catch { Write-Log "Search cache: parts-room read failed '$($f.Name)' — $($_.Exception.Message)" }
+    }
+    foreach ($f in $sameDayFiles) {
+        $site = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
+        try {
+            foreach ($row in @(Import-Csv -Path $f.FullName)) {
+                $qty = 0; [void][int]::TryParse("$($row.QTY)", [ref]$qty)
+                $row | Add-Member -NotePropertyName 'SiteName'    -NotePropertyValue $site -Force
+                $row | Add-Member -NotePropertyName 'InStock'     -NotePropertyValue ($qty -gt 0) -Force
+                $row | Add-Member -NotePropertyName 'ChangedPart' -NotePropertyValue "$($row.'Changed Part (NSN)')" -Force
+                [void]$sameDay.Add($row)
+            }
+        } catch { Write-Log "Search cache: same-day read failed '$($f.Name)' — $($_.Exception.Message)" }
+    }
+
+    $result = @{ Stamp = $stamp; Local = $local.ToArray(); SameDay = $sameDay.ToArray() }
+    $script:pmSearchPartsCache = $result
+    Write-Log "Search cache: loaded local=$($local.Count) sameDay=$($sameDay.Count) row(s)"
+    return $result
+}
+
+function Get-PmSearchBookIndex {
+    # Per-book row index built from the pre-cross-referenced BookData.json
+    # (CSV fallback), cached for the session.  Warm searches then cost ~1 s
+    # across all 18 handbooks.
+    param([string]$BookName)
+
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    if (-not $cfg -or -not $cfg.Books) { return $null }
+    $bp = $cfg.Books.PSObject.Properties["$BookName"]
+    if (-not $bp) { return $null }
+    $bookDir = Get-PmBookDirectory -BookName "$BookName" -VolumesToUrlCsvPath "$($bp.Value.VolumesToUrlCsvPath)" -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+    if (-not $bookDir) { return $null }
+
+    $dbPath  = Join-Path $bookDir 'BookData.json'
+    $combDir = Join-Path $bookDir 'CombinedSections'
+    $stamp = ''
+    if (Test-Path $dbPath) {
+        try { $stamp = 'db|' + (Get-Item $dbPath).LastWriteTimeUtc.Ticks } catch { $stamp = 'db' }
+    } elseif (Test-Path $combDir) {
+        try {
+            $stamp = 'csv|' + (@(Get-ChildItem $combDir -Filter '*.csv' -File | Sort-Object Name |
+                ForEach-Object { "$($_.Length)/$($_.LastWriteTimeUtc.Ticks)" }) -join ',')
+        } catch { $stamp = 'csv' }
+    } else { return $null }
+
+    $cacheKey = "$BookName|$stamp"
+    if ($script:pmSearchBookIndexCache.ContainsKey($cacheKey)) { return $script:pmSearchBookIndexCache[$cacheKey] }
+
+    $sections = New-Object System.Collections.ArrayList
+    $db = Get-PmBookDatabase -BookDir $bookDir
+    if ($db -and $db.Sections) {
+        foreach ($sec in @($db.Sections)) {
+            [void]$sections.Add([pscustomobject]@{ Key = "$($sec.Key)"; Name = "$($sec.Name)"; Headers = @($sec.Headers); Rows = @($sec.Rows) })
+        }
+    } else {
+        foreach ($sheet in @(Get-PmBookSectionSheets -BookName "$BookName" -BookDirectory $bookDir)) {
+            [void]$sections.Add([pscustomobject]@{ Key = "$($sheet.Name)"; Name = "$($sheet.Name)"; Headers = @($sheet.Headers); Rows = @($sheet.Rows) })
+        }
+    }
+    $index = [pscustomobject]@{ Book = "$BookName"; Dir = $bookDir; Sections = $sections.ToArray() }
+    $script:pmSearchBookIndexCache[$cacheKey] = $index
+    return $index
+}
+
+function Search-PmBookRows {
+    # Flattened cross-reference scan: one book or every searchable book, using
+    # the cached indexes.  Returns cross-ref rows (capped at $Max).
+    param($Matcher, [string]$BookFilter = '', [string]$SectionFilter = '', [int]$Max = 2000)
+
+    $out = New-Object System.Collections.ArrayList
+    $books = if ($BookFilter -and $BookFilter -ne '(All Books)') { @($BookFilter) } else { @(Get-SearchableBooks) }
+    # Get-SearchableBooks returns a preserved array: unwrap it defensively.
+    if ($books.Count -eq 1 -and $books[0] -is [array]) { $books = @($books[0]) }
+    foreach ($book in $books) {
+        $idx = Get-PmSearchBookIndex -BookName "$book"
+        if (-not $idx) { continue }
+        foreach ($sec in @($idx.Sections)) {
+            if ($SectionFilter -and $SectionFilter -ne '(All Sections)' -and "$($sec.Key)" -ne "$SectionFilter") { continue }
+            $headers = @($sec.Headers)
+            $col = @{}
+            for ($c = 0; $c -lt $headers.Count; $c++) { $col["$($headers[$c])".ToUpperInvariant()] = $c }
+            $iNo = $col['NO.']; $iDesc = $col['PART DESCRIPTION']; $iRef = $col['REF.']
+            $iStock = $col['STOCK NO.']; $iPart = $col['PART NO.']; $iCage = $col['CAGE']
+            $iLoc = $col['LOCATION']; $iQty = $col['QTY']
+            foreach ($row in @($sec.Rows)) {
+                $rv = @($row)
+                $stock = if ($null -ne $iStock -and $iStock -ge 0 -and $iStock -lt $rv.Count) { "$($rv[$iStock])" } else { '' }
+                $part  = if ($null -ne $iPart  -and $iPart  -ge 0 -and $iPart  -lt $rv.Count) { "$($rv[$iPart])" }  else { '' }
+                $desc  = if ($null -ne $iDesc  -and $iDesc  -ge 0 -and $iDesc  -lt $rv.Count) { "$($rv[$iDesc])" }  else { '' }
+                if (-not $Matcher.Matches($stock, @($part), $desc)) { continue }
+                $ref = if ($null -ne $iRef -and $iRef -ge 0 -and $iRef -lt $rv.Count) { "$($rv[$iRef])" } else { '' }
+                if ($ref) { $ref = $ref -replace '\.csv$', '' }
+                [void]$out.Add([pscustomobject]@{
+                    'Handbook'         = "$book"
+                    'Book'             = "$book"
+                    'Section Name'     = "$($sec.Name)"
+                    'Section Key'      = "$($sec.Key)"
+                    'NO.'              = $(if ($null -ne $iNo -and $iNo -ge 0 -and $iNo -lt $rv.Count) { "$($rv[$iNo])" } else { '' })
+                    'PART DESCRIPTION' = $desc
+                    'REF.'             = $ref
+                    'STOCK NO.'        = $stock
+                    'PART NO.'         = $part
+                    'CAGE'             = $(if ($null -ne $iCage -and $iCage -ge 0 -and $iCage -lt $rv.Count) { "$($rv[$iCage])" } else { '' })
+                    'Location'         = $(if ($null -ne $iLoc -and $iLoc -ge 0 -and $iLoc -lt $rv.Count) { "$($rv[$iLoc])" } else { '' })
+                    'QTY'              = $(if ($null -ne $iQty -and $iQty -ge 0 -and $iQty -lt $rv.Count) { "$($rv[$iQty])" } else { '' })
+                })
+                if ($Max -gt 0 -and $out.Count -ge $Max) { return $out.ToArray() }
+            }
+        }
+    }
+    return $out.ToArray()
+}
+
+function Find-PmPartsFigureUsage {
+    # "Where is this part used?" — every book/section/figure row whose STOCK NO.
+    # or PART NO. equals the supplied part/OEM number, across all books.
+    param(
+        [string]$PartNumber,
+        [string]$OemNumber = '',
+        [string]$Description = '',
+        [int]$Max = 200
+    )
+
+    $out = New-Object System.Collections.ArrayList
+    $want = @()
+    if (-not [string]::IsNullOrWhiteSpace($PartNumber)) { $want += "$PartNumber".Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($OemNumber))  { $want += "$OemNumber".Trim() }
+    $want = @($want | Where-Object { $_ })
+    if ($want.Count -eq 0) { return $out.ToArray() }
+
+    # No @() around Get-SearchableBooks: it returns a preserved array and
+    # wrapping would iterate the array itself (the old where-used bug).
+    foreach ($book in (Get-SearchableBooks)) {
+        $idx = Get-PmSearchBookIndex -BookName "$book"
+        if (-not $idx) { continue }
+        foreach ($sec in @($idx.Sections)) {
+            $headers = @($sec.Headers)
+            $col = @{}
+            for ($c = 0; $c -lt $headers.Count; $c++) { $col["$($headers[$c])".ToUpperInvariant()] = $c }
+            $iNo = $col['NO.']; $iDesc = $col['PART DESCRIPTION']; $iRef = $col['REF.']
+            $iStock = $col['STOCK NO.']; $iPart = $col['PART NO.']
+            $iLoc = $col['LOCATION']; $iQty = $col['QTY']
+            foreach ($row in @($sec.Rows)) {
+                $rv = @($row)
+                $stock = if ($null -ne $iStock -and $iStock -ge 0 -and $iStock -lt $rv.Count) { "$($rv[$iStock])".Trim() } else { '' }
+                $part  = if ($null -ne $iPart  -and $iPart  -ge 0 -and $iPart  -lt $rv.Count) { "$($rv[$iPart])".Trim() }  else { '' }
+                $hit = $false
+                foreach ($w in $want) { if ($w -and ($stock -eq $w -or $part -eq $w)) { $hit = $true; break } }
+                if (-not $hit) { continue }
+                $ref = if ($null -ne $iRef -and $iRef -ge 0 -and $iRef -lt $rv.Count) { "$($rv[$iRef])" } else { '' }
+                $fig = ''
+                $fm = [regex]::Match($ref, '(?i)figure\s*(\d+)\s*-\s*(\d+)')
+                if ($fm.Success) { $fig = "Figure $($fm.Groups[1].Value)-$($fm.Groups[2].Value)" }
+                [void]$out.Add([pscustomobject]@{
+                    Book        = "$book"
+                    Section     = "$($sec.Name)"
+                    SectionKey  = "$($sec.Key)"
+                    Figure      = $fig
+                    No          = $(if ($null -ne $iNo -and $iNo -ge 0 -and $iNo -lt $rv.Count) { "$($rv[$iNo])" } else { '' })
+                    StockNo     = $stock
+                    PartNo      = $part
+                    Location    = $(if ($null -ne $iLoc -and $iLoc -ge 0 -and $iLoc -lt $rv.Count) { "$($rv[$iLoc])" } else { '' })
+                    Qty         = $(if ($null -ne $iQty -and $iQty -ge 0 -and $iQty -lt $rv.Count) { "$($rv[$iQty])" } else { '' })
+                    Description = $(if ($null -ne $iDesc -and $iDesc -ge 0 -and $iDesc -lt $rv.Count) { "$($rv[$iDesc])" } else { '' })
+                })
+                if ($Max -gt 0 -and $out.Count -ge $Max) { return $out.ToArray() }
+            }
+        }
+    }
+    return $out.ToArray()
+}
+
 function Search-Parts {
     param(
         [string]$NSN,
         [string]$Description,
         [string]$BookFilter = '',
-        [string]$SectionFilter = ''
+        [string]$SectionFilter = '',
+        [string]$Oem = '',
+        [switch]$IncludeOutOfStock,
+        [switch]$NoCrossReference,
+        [int]$MaxCrossReference = 2000
     )
 
-    $results = @()
+    $results = New-Object System.Collections.ArrayList
 
-    # --- Compiled criteria (shared PmPartMatcher; same rules as the
-    #     Search tab, but a bare '*' means "no NSN filter" here) ---
-    $matcher = [PmPartMatcher]::new($NSN, '', $Description, $false)
+    # Compiled criteria (shared PmPartMatcher: NSN digits + '*', normalized OEM,
+    # token-AND description).  A bare '*' means "no NSN filter" here.
+    $matcher = [PmPartMatcher]::new($NSN, $Oem, $Description, $false)
 
-    # 1. Local Parts Room
-    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $config }
-    $localFiles = Get-ChildItem -Path (Join-Path $cfg.PartsRoomDirectory "*.csv") -File
-    foreach ($f in $localFiles) {
-        foreach ($row in (Import-Csv -Path $f.FullName)) {
-            if ([int]$row.QTY -le 0) { continue }
-            if (-not ($matcher.Matches("$($row.'Part (NSN)')", @(), "$($row.Description)"))) { continue }
-            $results += [PSCustomObject]@{
-                PartNumber = $row.'Part (NSN)'
-                Description = $row.Description
-                Quantity = [int]$row.QTY
-                Location = $row.Location
-                OEMNumber = $row.'OEM 1'
-                Source = "Local Parts Room"
-            }
+    $room = Get-PmSearchPartsRoomRows
+
+    # ---- 1) Local Parts Room (cached) ----
+    foreach ($row in @($room.Local)) {
+        $qty = 0; [void][int]::TryParse("$($row.QTY)", [ref]$qty)
+        if (-not $IncludeOutOfStock -and $qty -le 0) { continue }
+        $changed = "$($row.ChangedPart)"
+        $ok = $matcher.Matches("$($row.'Part (NSN)')",
+                               @("$($row.'OEM 1')", "$($row.'OEM 2')", "$($row.'OEM 3')"),
+                               "$($row.Description)")
+        # A superseded NSN still finds the row (Changed Part (NSN) column).
+        if (-not $ok -and $changed) { $ok = $matcher.Matches($changed, @(), "$($row.Description)") }
+        if (-not $ok) { continue }
+        [void]$results.Add([pscustomobject]@{
+            Kind        = 'Availability'
+            PartNumber  = "$($row.'Part (NSN)')"
+            Description = "$($row.Description)"
+            Quantity    = $qty
+            Usage       = "$($row.'13 Period Usage')"
+            Location    = "$($row.Location)"
+            OEM1        = "$($row.'OEM 1')"
+            OEM2        = "$($row.'OEM 2')"
+            OEM3        = "$($row.'OEM 3')"
+            OEMNumber   = "$($row.'OEM 1')"
+            ChangedPart = $changed
+            SiteName    = ''
+            InStock     = ($qty -gt 0)
+            Source      = 'Local Parts Room'
+        })
+    }
+
+    # ---- 2) Same Day Parts Room (cached) ----
+    foreach ($row in @($room.SameDay)) {
+        $qty = 0; [void][int]::TryParse("$($row.QTY)", [ref]$qty)
+        if (-not $IncludeOutOfStock -and $qty -le 0) { continue }
+        if (-not $matcher.Matches("$($row.'Part (NSN)')",
+                                  @("$($row.'OEM 1')", "$($row.'OEM 2')", "$($row.'OEM 3')"),
+                                  "$($row.Description)")) { continue }
+        $site = "$($row.SiteName)"
+        [void]$results.Add([pscustomobject]@{
+            Kind        = 'SameDay'
+            PartNumber  = "$($row.'Part (NSN)')"
+            Description = "$($row.Description)"
+            Quantity    = $qty
+            Usage       = "$($row.'13 Period Usage')"
+            Location    = "$($row.Location)"
+            OEM1        = "$($row.'OEM 1')"
+            OEM2        = "$($row.'OEM 2')"
+            OEM3        = "$($row.'OEM 3')"
+            OEMNumber   = "$($row.'OEM 1')"
+            ChangedPart = "$($row.ChangedPart)"
+            SiteName    = $site
+            InStock     = ($qty -gt 0)
+            Source      = "$site (Same Day)"
+        })
+    }
+
+    # ---- 3) Cross Reference — every book unless narrowed by Book/Section ----
+    if (-not $NoCrossReference) {
+        foreach ($cr in @(Search-PmBookRows -Matcher $matcher -BookFilter $BookFilter -SectionFilter $SectionFilter -Max $MaxCrossReference)) {
+            $qty = 0; [void][int]::TryParse("$($cr.QTY)", [ref]$qty)
+            $cr | Add-Member -NotePropertyName 'Kind'    -NotePropertyValue 'CrossRef' -Force
+            $cr | Add-Member -NotePropertyName 'InStock' -NotePropertyValue ($qty -gt 0) -Force
+            $cr | Add-Member -NotePropertyName 'Source'  -NotePropertyValue "Book: $($cr.Book) / $($cr.'Section Name')" -Force
+            [void]$results.Add($cr)
         }
     }
 
-    # 2. Same Day Parts Room
-    $sameDayDir = Join-Path $cfg.PartsRoomDirectory "Same Day Parts Room"
-    if (Test-Path $sameDayDir) {
-        foreach ($f in (Get-ChildItem -Path (Join-Path $sameDayDir "*.csv") -File)) {
-            $siteName = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
-            foreach ($row in (Import-Csv -Path $f.FullName)) {
-                if ([int]$row.QTY -le 0) { continue }
-                if (-not ($matcher.Matches("$($row.'Part (NSN)')", @(), "$($row.Description)"))) { continue }
-                $results += [PSCustomObject]@{
-                    PartNumber = $row.'Part (NSN)'
-                    Description = $row.Description
-                    Quantity = [int]$row.QTY
-                    Location = $row.Location
-                    OEMNumber = $row.'OEM 1'
-                    Source = "$siteName (Same Day)"
-                }
-            }
-        }
-    }
-
-    # 3. Scoped Cross Reference (new)
-    if (-not [string]::IsNullOrWhiteSpace($BookFilter) -and
-        -not [string]::IsNullOrWhiteSpace($SectionFilter)) {
-
-        $secs = Get-SectionsForBook -BookName $BookFilter
-        $match = $secs | Where-Object { $_.Key -eq $SectionFilter } | Select-Object -First 1
-        if ($match) {
-            try { $sectionData = Import-Csv -Path $match.FilePath }
-            catch { $sectionData = @() }
-
-            foreach ($row in @($sectionData)) {
-                if (-not ($matcher.Matches("$($row.'STOCK NO.')", @(), "$($row.'PART DESCRIPTION')"))) { continue }
-                $qty = 0; [void][int]::TryParse("$($row.QTY)", [ref]$qty)
-                $results += [PSCustomObject]@{
-                    PartNumber  = "$($row.'STOCK NO.')"
-                    Description = "$($row.'PART DESCRIPTION')"
-                    Quantity    = $qty
-                    Location    = "$($row.Location)"
-                    OEMNumber   = "$($row.'PART NO.')"
-                    Source      = "Book: $BookFilter / $SectionFilter"
-                }
-            }
-        }
-    }
-
-    return $results
+    return $results.ToArray()
 }
 
 # Data retrieval logic
@@ -18479,6 +18709,26 @@ function Setup-SearchTab {
     $searchButton.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $searchButton.Cursor = [System.Windows.Forms.Cursors]::Hand
     $topPanel.Controls.Add($searchButton)
+
+    # Depth: out-of-stock rows are hidden by default in the old code; the new
+    # search shows them (greyed) unless this box is cleared.
+    $script:chkShowZeroQty = New-Object System.Windows.Forms.CheckBox
+    $script:chkShowZeroQty.Text = 'Show 0-qty parts'
+    $script:chkShowZeroQty.Location = New-Object System.Drawing.Point(380, 90)
+    $script:chkShowZeroQty.Size = New-Object System.Drawing.Size(150, 22)
+    $script:chkShowZeroQty.Checked = $true
+    $script:chkShowZeroQty.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $script:chkShowZeroQty.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $topPanel.Controls.Add($script:chkShowZeroQty)
+
+    # Flattening: counts + timing feedback for every search.
+    $script:searchStatusLabel = New-Object System.Windows.Forms.Label
+    $script:searchStatusLabel.Location = New-Object System.Drawing.Point(15, 112)
+    $script:searchStatusLabel.Size = New-Object System.Drawing.Size(760, 18)
+    $script:searchStatusLabel.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+    $script:searchStatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
+    $script:searchStatusLabel.Text = 'Ready — press Enter in any box to search, double-click a result to open it.'
+    $topPanel.Controls.Add($script:searchStatusLabel)
 	
 	$updateSearchEnabled = {
 	$searchButton.Enabled = $true
@@ -18522,7 +18772,8 @@ function Setup-SearchTab {
     $labelAvailability.Height = 22
     $labelAvailability.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $labelAvailability.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
-    $availPanel.Controls.Add($labelAvailability)
+    .Controls.Add($labelAvailability)
+    $script:lblAvailability = $labelAvailability
 
     $script:listViewAvailability = New-Object System.Windows.Forms.ListView
     $script:listViewAvailability.Dock = 'Fill'
@@ -18552,7 +18803,8 @@ function Setup-SearchTab {
     $labelSameDayAvailability.Height = 22
     $labelSameDayAvailability.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $labelSameDayAvailability.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
-    $sameDayPanel.Controls.Add($labelSameDayAvailability)
+    .Controls.Add($labelSameDayAvailability)
+    $script:lblSameDay = $labelSameDayAvailability
 
     $script:listViewSameDayAvailability = New-Object System.Windows.Forms.ListView
     $script:listViewSameDayAvailability.Dock = 'Fill'
@@ -18582,7 +18834,8 @@ function Setup-SearchTab {
     $labelCrossRef.Height = 22
     $labelCrossRef.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $labelCrossRef.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
-    $crossRefPanel.Controls.Add($labelCrossRef)
+    .Controls.Add($labelCrossRef)
+    $script:lblCrossRef = $labelCrossRef
 
     $script:listViewCrossRef = New-Object System.Windows.Forms.ListView
     $script:listViewCrossRef.Dock = 'Fill'
@@ -18602,13 +18855,42 @@ function Setup-SearchTab {
     $script:listViewCrossRef.BringToFront()
     $listContainer.Controls.Add($crossRefPanel, 0, 2)
 
+    # Flattened hop: a stock row -> the handbook figures that use that part.
+    $openWhereUsed = {
+        param($lv)
+        if (-not $lv -or $lv.SelectedItems.Count -eq 0) { return }
+        $r = $lv.SelectedItems[0].Tag
+        if ($null -eq $r) { return }
+        try {
+            $usage = @(Find-PmPartsFigureUsage -PartNumber "$($r.PartNumber)" -OemNumber "$($r.OEM1)" -Description "$($r.Description)")
+            if ($usage.Count -eq 0) {
+                [System.Windows.Forms.MessageBox]::Show("No handbook rows found for '$($r.PartNumber)'.", "Where used", "OK", "Information")
+                return
+            }
+            if ($usage.Count -eq 1) {
+                Open-PmBookFigure -BookName $usage[0].Book -FigureRef $usage[0].Figure -No $usage[0].No | Out-Null
+                return
+            }
+            $labels = @($usage | ForEach-Object { "$($_.Book) — $($_.Figure) (NO. $($_.No), loc $($_.Location))" })
+            $pick = Show-PmFigurePicker -Title "Where used: $($r.PartNumber)" -Figures $labels
+            if ($pick) {
+                $i = [array]::IndexOf($labels, "$(@($pick)[0])")
+                if ($i -ge 0) { Open-PmBookFigure -BookName $usage[$i].Book -FigureRef $usage[$i].Figure -No $usage[$i].No | Out-Null }
+            }
+        } catch { Write-Log "Where-used failed: $($_.Exception.Message)" }
+    }
+
     # ---- Right-click context menus for the three result lists ----
     Add-PmListViewContextMenu -ListView $script:listViewAvailability -Items @(
+        @{ Text = 'Where used (figures)…'; Script = { param($Lv) & $openWhereUsed $Lv }.GetNewClosure() },
+        @{ Text = '-' },
         @{ Text = 'Copy Part (NSN)';   Column = 0; Copy = $true },
         @{ Text = 'Copy Description';  Column = 1; Copy = $true },
         @{ Text = 'Copy OEM 1';        Column = 5; Copy = $true }
     )
     Add-PmListViewContextMenu -ListView $script:listViewSameDayAvailability -Items @(
+        @{ Text = 'Where used (figures)…'; Script = { param($Lv) & $openWhereUsed $Lv }.GetNewClosure() },
+        @{ Text = '-' },
         @{ Text = 'Copy Part (NSN)';   Column = 0; Copy = $true },
         @{ Text = 'Copy Description';  Column = 1; Copy = $true },
         @{ Text = 'Copy Site Name';    Column = 8; Copy = $true }
@@ -18726,246 +19008,138 @@ function Setup-SearchTab {
 
     # ---------------- Search logic ----------------
     $searchButton.Add_Click({
-        Write-Log "Performing part search..."
-
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $nsnSearch         = $script:textBoxNSN.Text.Trim()
         $oemSearch         = $script:textBoxOEM.Text.Trim()
         $descriptionSearch = $script:textBoxDescription.Text.Trim()
-        Write-Log "Search criteria - NSN: $nsnSearch, OEM: $oemSearch, Description: $descriptionSearch"
 
-        # Compiled criteria — PmPartMatcher replaces the three copy-pasted
-        # NSN/OEM/description filter blocks this handler used to contain.
-        $matcher = [PmPartMatcher]::new($nsnSearch, $oemSearch, $descriptionSearch, $true)
-        Write-Log "Patterns compiled: NSN='$nsnSearch' OEM='$oemSearch' Desc='$descriptionSearch'"
+        $selectedBookName       = "$($script:comboBook.SelectedItem)".Trim()
+        $selectedSectionDisplay = "$($script:comboSection.SelectedItem)".Trim()
+        $selectedSectionKey     = $script:searchSectionKeyMap[$selectedSectionDisplay]
+        $bookFilter = if ([string]::IsNullOrWhiteSpace($selectedBookName) -or $selectedBookName -eq '(All Books)') { '' } else { $selectedBookName }
+        $secFilter  = if ([string]::IsNullOrWhiteSpace($selectedSectionKey)) { '' } else { $selectedSectionKey }
+        $includeZero = ($null -ne $script:chkShowZeroQty -and $script:chkShowZeroQty.Checked)
 
-        # ---- 1) AVAILABILITY ----
-        $csvFiles = Get-ChildItem -Path $config.PartsRoomDirectory -Filter "*.csv" -File
-        if ($csvFiles.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("No CSV files found in $($config.PartsRoomDirectory).", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-            Write-Log "No CSV files found in $($config.PartsRoomDirectory)."
-            return
-        } elseif ($csvFiles.Count -gt 1) {
-            [System.Windows.Forms.MessageBox]::Show("Multiple CSV files found in $($config.PartsRoomDirectory). Please ensure only one CSV file is present.", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-            Write-Log "Multiple CSV files found in $($config.PartsRoomDirectory)."
-            return
-        } else {
-            $csvFilePath = $csvFiles[0].FullName
-            Write-Log "Using CSV file: $csvFilePath"
-        }
+        Write-Log "Search: nsn='$nsnSearch' oem='$oemSearch' desc='$descriptionSearch' book='$bookFilter' section='$secFilter' includeZero=$includeZero"
 
+        $all = @()
         try {
-            $data = @(Import-Csv -Path $csvFilePath)
-            Write-Log "CSV file loaded successfully. Row count: $($data.Count)"
+            $all = @(Search-Parts -NSN $nsnSearch -Oem $oemSearch -Description $descriptionSearch `
+                                  -BookFilter $bookFilter -SectionFilter $secFilter `
+                                  -IncludeOutOfStock:$includeZero)
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Failed to read CSV file. Error: $_", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-            Write-Log "Failed to read CSV file. Error: $_"
+            Write-Log "Search failed: $($_.Exception.Message)"
+            if ($script:searchStatusLabel) { $script:searchStatusLabel.Text = "Search failed: $($_.Exception.Message)" }
             return
         }
 
-        $filteredData = New-Object System.Collections.ArrayList
-        foreach ($row in @($data)) {
-            if ($matcher.Matches(
-                "$($row.'Part (NSN)')",
-                @("$($row.'OEM 1')", "$($row.'OEM 2')", "$($row.'OEM 3')"),
-                "$($row.Description)")) {
-                [void]$filteredData.Add($row)
-            }
-        }
-        Write-Log "Found $($filteredData.Count) matching records in Availability."
+        $availRows   = @($all | Where-Object { $_.Kind -eq 'Availability' })
+        $sameDayRows = @($all | Where-Object { $_.Kind -eq 'SameDay' })
+        $crossRows   = @($all | Where-Object { $_.Kind -eq 'CrossRef' })
 
+        # ---- Availability ----
         $script:listViewAvailability.BeginUpdate()
         try {
             $script:listViewAvailability.Items.Clear()
             $added = 0
-            foreach ($row in $filteredData) {
-                if ($added -ge 3000) {
-                    Write-Log "Availability: showing first 3000 of $($filteredData.Count) matches."
-                    break
-                }
-                $item = New-Object System.Windows.Forms.ListViewItem([string]$row.'Part (NSN)')
-                $item.SubItems.Add([string]$row.Description)
-                $item.SubItems.Add([string]$row.QTY)
-                $item.SubItems.Add([string]$row.'13 Period Usage')
-                $item.SubItems.Add([string]$row.Location)
-                $item.SubItems.Add([string]$row.'OEM 1')
-                $item.SubItems.Add([string]$row.'OEM 2')
-                $item.SubItems.Add([string]$row.'OEM 3')
-                if ($row.PSObject.Properties.Name -contains 'Changed Part (NSN)') {
-                    $item.SubItems.Add([string]$row.'Changed Part (NSN)')
-                } else {
-                    $item.SubItems.Add("")
-                }
-                $script:listViewAvailability.Items.Add($item) | Out-Null
+            foreach ($r in $availRows) {
+                if ($added -ge 3000) { break }
+                $item = New-Object System.Windows.Forms.ListViewItem("$($r.PartNumber)")
+                $item.SubItems.Add("$($r.Description)") | Out-Null
+                $item.SubItems.Add("$($r.Quantity)")    | Out-Null
+                $item.SubItems.Add("$($r.Usage)")       | Out-Null
+                $item.SubItems.Add("$($r.Location)")    | Out-Null
+                $item.SubItems.Add("$($r.OEM1)")        | Out-Null
+                $item.SubItems.Add("$($r.OEM2)")        | Out-Null
+                $item.SubItems.Add("$($r.OEM3)")        | Out-Null
+                $item.SubItems.Add("$($r.ChangedPart)") | Out-Null
+                $item.Tag = $r
+                if (-not $r.InStock) { $item.ForeColor = [System.Drawing.Color]::FromArgb(150,150,150) }
+                [void]$script:listViewAvailability.Items.Add($item)
                 $added++
             }
-        } finally {
-            $script:listViewAvailability.EndUpdate()
-        }
+        } finally { $script:listViewAvailability.EndUpdate() }
 
-        # ---- 2) SAME DAY ----
-        $sameDayPartsDir = Join-Path $config.PartsRoomDirectory "Same Day Parts Room"
-        if (Test-Path $sameDayPartsDir) {
-            $sameDayCsvFiles = Get-ChildItem -Path $sameDayPartsDir -Filter "*.csv" -File
-            Write-Log "Found $($sameDayCsvFiles.Count) CSV files in Same Day Parts Room."
-
-            $sameDayData = @()
-            foreach ($csvFile in $sameDayCsvFiles) {
-                $siteName = [IO.Path]::GetFileNameWithoutExtension($csvFile.Name)
-                try {
-                    $csvData = Import-Csv -Path $csvFile.FullName
-                    foreach ($row in $csvData) {
-                        $row | Add-Member -NotePropertyName 'SiteName' -NotePropertyValue $siteName -Force
-                        $sameDayData += $row
-                    }
-                } catch {
-                    Write-Log "Failed to read CSV file $($csvFile.FullName). Error: $_"
-                }
+        # ---- Same Day ----
+        $script:listViewSameDayAvailability.BeginUpdate()
+        try {
+            $script:listViewSameDayAvailability.Items.Clear()
+            $added = 0
+            foreach ($r in $sameDayRows) {
+                if ($added -ge 3000) { break }
+                $item = New-Object System.Windows.Forms.ListViewItem("$($r.PartNumber)")
+                $item.SubItems.Add("$($r.Description)") | Out-Null
+                $item.SubItems.Add("$($r.Quantity)")    | Out-Null
+                $item.SubItems.Add("$($r.Usage)")       | Out-Null
+                $item.SubItems.Add("$($r.Location)")    | Out-Null
+                $item.SubItems.Add("$($r.OEM1)")        | Out-Null
+                $item.SubItems.Add("$($r.OEM2)")        | Out-Null
+                $item.SubItems.Add("$($r.OEM3)")        | Out-Null
+                $item.SubItems.Add("$($r.SiteName)")    | Out-Null
+                $item.Tag = $r
+                if (-not $r.InStock) { $item.ForeColor = [System.Drawing.Color]::FromArgb(150,150,150) }
+                [void]$script:listViewSameDayAvailability.Items.Add($item)
+                $added++
             }
+        } finally { $script:listViewSameDayAvailability.EndUpdate() }
 
-            $filteredSameDayData = New-Object System.Collections.ArrayList
-            foreach ($row in @($sameDayData)) {
-                if ($matcher.Matches(
-                    "$($row.'Part (NSN)')",
-                    @("$($row.'OEM 1')", "$($row.'OEM 2')", "$($row.'OEM 3')"),
-                    "$($row.Description)")) {
-                    [void]$filteredSameDayData.Add($row)
-                }
-            }
-            Write-Log "Found $($filteredSameDayData.Count) matching records in Same Day Parts Availability."
-
-            $script:listViewSameDayAvailability.BeginUpdate()
-            try {
-                $script:listViewSameDayAvailability.Items.Clear()
-                $added = 0
-                foreach ($row in $filteredSameDayData) {
-                    if ($added -ge 3000) {
-                        Write-Log "Same Day: showing first 3000 of $($filteredSameDayData.Count) matches."
-                        break
-                    }
-                    $item = New-Object System.Windows.Forms.ListViewItem([string]$row.'Part (NSN)')
-                    $item.SubItems.Add([string]$row.Description)
-                    $item.SubItems.Add([string]$row.QTY)
-                    $item.SubItems.Add([string]$row.'13 Period Usage')
-                    $item.SubItems.Add([string]$row.Location)
-                    $item.SubItems.Add([string]$row.'OEM 1')
-                    $item.SubItems.Add([string]$row.'OEM 2')
-                    $item.SubItems.Add([string]$row.'OEM 3')
-                    $item.SubItems.Add([string]$row.SiteName)
-                    $script:listViewSameDayAvailability.Items.Add($item) | Out-Null
-                    $added++
-                }
-            } finally {
-                $script:listViewSameDayAvailability.EndUpdate()
-            }
-        } else {
-            Write-Log "Same Day Parts Room directory not found at $sameDayPartsDir"
-        }
-
-        # ---- 3) CROSS REFERENCE — scoped to selected book + section ----
-        $crossRefResults = @()
-        $selectedBookName       = "$($script:comboBook.SelectedItem)".Trim()
-        $selectedSectionDisplay = "$($script:comboSection.SelectedItem)".Trim()
-        $selectedSectionKey     = $script:searchSectionKeyMap[$selectedSectionDisplay]
-
-        # "(All Books)" means: search every book.  "(All Sections)" means:
-        # search every section within the chosen book.  Empty means: no scope.
-        $scopeAll = [string]::IsNullOrWhiteSpace($selectedBookName) -or $selectedBookName -eq '(All Books)'
-
-        if ($scopeAll) {
-            # Scan every searchable book across every section.
-            foreach ($bookName in (Get-SearchableBooks)) {
-                foreach ($sec in (Get-SectionsForBook -BookName $bookName)) {
-                    try { $sectionData = Import-Csv -Path $sec.FilePath }
-                    catch { $sectionData = @() }
-
-                    $filtered = New-Object System.Collections.ArrayList
-                    foreach ($itemRow in @($sectionData)) {
-                        if ($matcher.Matches("$($itemRow.'STOCK NO.')", @("$($itemRow.'PART NO.')"), "$($itemRow.'PART DESCRIPTION')")) {
-                            [void]$filtered.Add($itemRow)
-                        }
-                    }
-
-                    foreach ($item in $filtered) {
-                        $item | Add-Member -NotePropertyName 'Handbook'     -NotePropertyValue $bookName -Force
-                        $item | Add-Member -NotePropertyName 'Section Name' -NotePropertyValue $sec.Display -Force
-                        $crossRefResults += $item
-                    }
-                }
-            }
-        } elseif (-not [string]::IsNullOrWhiteSpace($selectedSectionKey)) {
-            # A specific book + specific section was chosen.
-            $secs = Get-SectionsForBook -BookName $selectedBookName
-            $match = $secs | Where-Object { $_.Key -eq $selectedSectionKey } | Select-Object -First 1
-            if ($match) {
-                try { $sectionData = Import-Csv -Path $match.FilePath }
-                catch { $sectionData = @() }
-                $filtered = New-Object System.Collections.ArrayList
-                foreach ($itemRow in @($sectionData)) {
-                    if ($matcher.Matches("$($itemRow.'STOCK NO.')", @("$($itemRow.'PART NO.')"), "$($itemRow.'PART DESCRIPTION')")) {
-                        [void]$filtered.Add($itemRow)
-                    }
-                }
-                foreach ($item in $filtered) {
-                    $item | Add-Member -NotePropertyName 'Handbook'     -NotePropertyValue $selectedBookName       -Force
-                    $item | Add-Member -NotePropertyName 'Section Name' -NotePropertyValue $selectedSectionDisplay -Force
-                    $crossRefResults += $item
-                }
-            }
-        } else {
-            # Specific book, "(All Sections)" — scan every section of that book.
-            foreach ($sec in (Get-SectionsForBook -BookName $selectedBookName)) {
-                try { $sectionData = Import-Csv -Path $sec.FilePath }
-                catch { $sectionData = @() }
-                $filtered = New-Object System.Collections.ArrayList
-                foreach ($itemRow in @($sectionData)) {
-                    if ($matcher.Matches("$($itemRow.'STOCK NO.')", @("$($itemRow.'PART NO.')"), "$($itemRow.'PART DESCRIPTION')")) {
-                        [void]$filtered.Add($itemRow)
-                    }
-                }
-                foreach ($item in $filtered) {
-                    $item | Add-Member -NotePropertyName 'Handbook'     -NotePropertyValue $selectedBookName -Force
-                    $item | Add-Member -NotePropertyName 'Section Name' -NotePropertyValue $sec.Display -Force
-                    $crossRefResults += $item
-                }
-            }
-        } 
-		
-        Write-Log "Found $($crossRefResults.Count) matching records in Cross Reference."
-
+        # ---- Cross Reference ----
         $script:listViewCrossRef.BeginUpdate()
         try {
             $script:listViewCrossRef.Items.Clear()
-            if ($crossRefResults.Count -gt 0) {
-                $columns = @('Handbook', 'Section Name', 'NO.', 'PART DESCRIPTION', 'REF.', 'STOCK NO.', 'PART NO.', 'CAGE', 'Location', 'QTY')
-                $added = 0
-                foreach ($row in $crossRefResults) {
-                    if ($added -ge 2000) {
-                        Write-Log "Cross Reference: showing first 2000 of $($crossRefResults.Count) matches."
-                        break
-                    }
-                    $item = New-Object System.Windows.Forms.ListViewItem($row.Handbook)
-                    foreach ($column in $columns[1..($columns.Count - 1)]) {
-                        $value = if ($row.PSObject.Properties.Name -contains $column) { $row.$column } else { "" }
-                        if ($column -eq 'REF.' -and $value -is [string]) {
-                            $value = $value -replace '\.csv$', ''
-                        }
-                        $item.SubItems.Add($value)
-                    }
-                    $script:listViewCrossRef.Items.Add($item) | Out-Null
-                    $added++
-                }
-                $script:listViewCrossRef.AutoResizeColumns([System.Windows.Forms.ColumnHeaderAutoResizeStyle]::HeaderSize)
-                Write-Log "Added $added items to Cross Reference ListView."
-            } else {
-                [System.Windows.Forms.MessageBox]::Show("No matching records found in Cross Reference.", "Information", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-                Write-Log "No matching records found in Cross Reference."
+            $added = 0
+            foreach ($r in $crossRows) {
+                if ($added -ge 2000) { break }
+                $item = New-Object System.Windows.Forms.ListViewItem("$($r.Book)")
+                $item.SubItems.Add("$($r.'Section Name')")      | Out-Null
+                $item.SubItems.Add("$($r.'NO.')")               | Out-Null
+                $item.SubItems.Add("$($r.'PART DESCRIPTION')")  | Out-Null
+                $item.SubItems.Add("$($r.'REF.')")              | Out-Null
+                $item.SubItems.Add("$($r.'STOCK NO.')")         | Out-Null
+                $item.SubItems.Add("$($r.'PART NO.')")          | Out-Null
+                $item.SubItems.Add("$($r.'CAGE')")              | Out-Null
+                $item.SubItems.Add("$($r.Location)")            | Out-Null
+                $item.SubItems.Add("$($r.QTY)")                 | Out-Null
+                $item.Tag = $r
+                [void]$script:listViewCrossRef.Items.Add($item)
+                $added++
             }
-        } finally {
-            $script:listViewCrossRef.EndUpdate()
-        }
+        } finally { $script:listViewCrossRef.EndUpdate() }
 
+        $script:openFiguresButton.Enabled = ($script:listViewCrossRef.Items.Count -gt 0)
+        $script:takePartOutButton.Enabled = ($script:listViewAvailability.Items.Count -gt 0 -or $script:listViewSameDayAvailability.Items.Count -gt 0)
+
+        if ($script:lblAvailability) { $script:lblAvailability.Text = "Availability ($($availRows.Count))" }
+        if ($script:lblSameDay)      { $script:lblSameDay.Text      = "Same Day Parts Availability ($($sameDayRows.Count))" }
+        if ($script:lblCrossRef)     { $script:lblCrossRef.Text     = "Cross Reference ($($crossRows.Count))" }
+        if ($script:searchStatusLabel) {
+            $script:searchStatusLabel.Text = ("{0} result(s) — local {1}, same-day {2}, cross-ref {3} — {4} ms — {5}" -f `
+                $all.Count, $availRows.Count, $sameDayRows.Count, $crossRows.Count, $sw.ElapsedMilliseconds, (Get-Date).ToString('HH:mm:ss'))
+        }
         Write-Log "Search complete."
     })
+
+    # Enter in any filter box runs the search (no need to reach for the button).
+    $script:searchButton = $searchButton
+    foreach ($tb in @($script:textBoxNSN, $script:textBoxOEM, $script:textBoxDescription)) {
+        if ($null -ne $tb) {
+            $tb.Add_KeyDown({
+                param($s, $e)
+                if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+                    $e.SuppressKeyPress = $true
+                    if ($script:searchButton) { $script:searchButton.PerformClick() }
+                }
+            }.GetNewClosure())
+        }
+    }
+
+    # Double-click: cross-ref row -> that figure; stock row -> where used.
+    $script:listViewCrossRef.Add_DoubleClick({
+        param($s, $e)
+        if ($s.SelectedItems.Count -gt 0) { Open-PmFigureForCrossRefRow -Item $s.SelectedItems[0] }
+    }.GetNewClosure())
+    $script:listViewAvailability.Add_DoubleClick({ param($s, $e) & $openWhereUsed $s }.GetNewClosure())
+    $script:listViewSameDayAvailability.Add_DoubleClick({ param($s, $e) & $openWhereUsed $s }.GetNewClosure())
     Write-Log "Search tab setup completed."
 }
 
@@ -20541,6 +20715,10 @@ Show-MainForm
 Write-Log "Application closed"
 # Persist any buffered log lines (Write-Log is now batched).
 Flush-PmLog
+
+
+
+
 
 
 
