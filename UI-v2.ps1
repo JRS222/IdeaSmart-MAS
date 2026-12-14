@@ -2058,6 +2058,46 @@ function Find-PmBookFigureHtml {
     return $null
 }
 
+function Get-PmFigureTitle {
+    # Human-readable figure name from the book's Volumes-to-URL.csv
+    # ("Figure No.,Name,Section No.,MS Book No,Volume,URL").  Cached per
+    # book folder so repeated clicks do no I/O.
+    param([string]$BookDir, [string]$FigureRef)
+    if (-not $BookDir -or -not $FigureRef) { return '' }
+    $m = [regex]::Match("$FigureRef", '(?i)figure\s*(\d+)\s*-\s*(\d+)')
+    if (-not $m.Success) { return '' }
+    $key = "$($m.Groups[1].Value)-$($m.Groups[2].Value)"
+
+    if (-not $script:pmFigureTitleCache) { $script:pmFigureTitleCache = @{} }
+    $vol = Join-Path $BookDir 'Volumes-to-URL.csv'
+    $stamp = 0
+    if (Test-Path $vol) {
+        try { $stamp = (Get-Item $vol).LastWriteTimeUtc.Ticks } catch { $stamp = 0 }
+    }
+    $cacheKey = "$BookDir|$stamp"
+    if (-not $script:pmFigureTitleCache.ContainsKey($cacheKey)) {
+        $map = @{}
+        if (Test-Path $vol) {
+            try {
+                foreach ($row in @(Import-Csv -Path $vol)) {
+                    $k = "$($row.'Figure No.')".Trim()
+                    $n = "$($row.Name)".Trim()
+                    if ($k -and $n -and -not $map.ContainsKey($k)) { $map[$k] = $n }
+                }
+            } catch {
+                Write-Log "Get-PmFigureTitle: could not read '$vol' — $($_.Exception.Message)"
+            }
+        }
+        $script:pmFigureTitleCache[$cacheKey] = $map
+        if ($script:pmFigureTitleCache.Count -gt 200) {
+            $script:pmFigureTitleCache = @{ $cacheKey = $map }
+        }
+    }
+    $cache = $script:pmFigureTitleCache[$cacheKey]
+    if ($cache.ContainsKey($key)) { return $cache[$key] }
+    return ''
+}
+
 function Open-PmBookFigure {
     # Opens one parts-book figure in the in-app viewer.  When -No is supplied
     # (the row's item number) that row is highlighted in the drawing.
@@ -2068,6 +2108,36 @@ function Open-PmBookFigure {
         [string]$FigureRef = '',
         [string]$No = ''
     )
+
+    # Robustness: some call paths can hand us an empty BookDir (e.g. a viewer
+    # window created by an older app instance).  Re-resolve it from the book
+    # name so a REF click can never dead-end on a blank path.
+    if ([string]::IsNullOrWhiteSpace($BookDir) -or -not (Test-Path (Join-Path $BookDir 'HTML and CSV Files'))) {
+        $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+        $resolved = $null
+        if ($BookName -and $cfg -and $cfg.Books) {
+            $bp = $cfg.Books.PSObject.Properties[$BookName]
+            if ($bp) {
+                $cand = Split-Path -Path "$($bp.Value.VolumesToUrlCsvPath)" -Parent
+                if ($cand -and (Test-Path (Join-Path $cand 'HTML and CSV Files'))) { $resolved = $cand }
+            }
+            if (-not $resolved -and "$($cfg.PartsBooksDirectory)" -and (Test-Path "$($cfg.PartsBooksDirectory)")) {
+                $want = @($BookName, (Sanitize-BookFolderName $BookName))
+                foreach ($d in @(Get-ChildItem -Path "$($cfg.PartsBooksDirectory)" -Directory -ErrorAction SilentlyContinue)) {
+                    if ($want -contains $d.Name -and (Test-Path (Join-Path $d.FullName 'HTML and CSV Files'))) {
+                        $resolved = $d.FullName
+                        break
+                    }
+                }
+            }
+        }
+        if ($resolved) {
+            Write-Log "Open-PmBookFigure: resolved book folder for '$BookName' -> '$resolved' (caller passed '$BookDir')"
+            $BookDir = $resolved
+        } else {
+            Write-Log "Open-PmBookFigure: could not resolve a book folder (book='$BookName', given='$BookDir')"
+        }
+    }
 
     $htmlPath = Find-PmBookFigureHtml -BookDir $BookDir -FigureRef $FigureRef
     if (-not $htmlPath) {
@@ -2082,6 +2152,9 @@ function Open-PmBookFigure {
 
     try {
         $figLabel = [System.IO.Path]::GetFileNameWithoutExtension($htmlPath)
+        $figNo = ($figLabel -replace '^(?i)figure\s*', '').Trim()
+        $figTitle = Get-PmFigureTitle -BookDir $BookDir -FigureRef $FigureRef
+        $winTitle = if ($figTitle) { "Figure $figNo - $figTitle — $BookName" } else { "Figure $figNo — $BookName" }
         if (-not [string]::IsNullOrWhiteSpace($No)) {
             $raw     = [System.IO.File]::ReadAllText($htmlPath)
             $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items @($No)
@@ -2089,10 +2162,14 @@ function Open-PmBookFigure {
             if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
             $safeFig = ($figLabel -replace '[^\w\-]', '_')
             $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
-            [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
-            return (Show-PmHtmlViewer -Title "Figure $figLabel — $BookName" -Path $tmpPath)
+            # BOM is required: the figure pages are UTF-8 but also carry a
+            # legacy "charset=iso-8859-1" meta tag.  IE uses the BOM when
+            # present and the meta when not — without the BOM the page renders
+            # its UTF-8 title text as mojibake (e.g. "ÎÞ¿É").
+            [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($true)))
+            return (Show-PmHtmlViewer -Title $winTitle -Path $tmpPath)
         }
-        return (Show-PmHtmlViewer -Title "Figure $figLabel — $BookName" -Path $htmlPath)
+        return (Show-PmHtmlViewer -Title $winTitle -Path $htmlPath)
     } catch {
         Write-Log "Open-PmBookFigure failed: $($_.Exception.GetType().Name): $($_.Exception.Message)"
         if (-not $global:PM_HEADLESS) {
@@ -2433,6 +2510,74 @@ function Show-PmSpreadsheetViewer {
     $form.Show()
 }
 
+function New-PmSectionMapFromNamesFile {
+    # Builds an ordered "Section N" -> "<name>" map from a SectionNames.txt
+    # (lines look like "Section 3 ICS-3 Reader System Components").
+    # Stored into Config.json at book-creation time so the app never needs
+    # to re-read the txt for new books.
+    param([string]$Path)
+
+    $map = [ordered]@{}
+    if (-not $Path -or -not (Test-Path $Path)) { return $map }
+    foreach ($line in (Get-Content -Path $Path -ErrorAction SilentlyContinue)) {
+        if ("$line" -match '^Section\s+(\d+)\s*[-:]?\s*(.*)$') {
+            $map["Section $($Matches[1])"] = "$($Matches[2])".Trim()
+        }
+    }
+    return $map
+}
+
+function Get-PmBookSectionNames {
+    # Section display names for a book, cheapest source first:
+    #   1. Config.json -> Books.<book>.SectionMap  (written at download time;
+    #      already in memory, zero file I/O)
+    #   2. the legacy SectionNames.txt (parsed once per file version, cached)
+    # Returns a hashtable: "Section 3" -> "<name>".
+    param([string]$BookName, [string]$BookDir = '')
+
+    $map = @{}
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+
+    if ($BookName -and $cfg -and $cfg.Books) {
+        $bp = $cfg.Books.PSObject.Properties[$BookName]
+        if ($bp -and $bp.Value.PSObject.Properties['SectionMap'] -and $bp.Value.SectionMap) {
+            foreach ($p in $bp.Value.SectionMap.PSObject.Properties) {
+                if (-not [string]::IsNullOrWhiteSpace("$($p.Value)")) { $map["$($p.Name)"] = "$($p.Value)" }
+            }
+            if ($map.Count -gt 0) { return $map }
+        }
+    }
+
+    if (-not $BookDir) {
+        $vol = ''
+        if ($BookName -and $cfg -and $cfg.Books -and $cfg.Books.PSObject.Properties[$BookName]) {
+            $vol = "$($cfg.Books.PSObject.Properties[$BookName].Value.VolumesToUrlCsvPath)"
+        }
+        $pbd = if ($cfg) { "$($cfg.PartsBooksDirectory)" } else { '' }
+        $BookDir = Get-PmBookDirectory -BookName $BookName -VolumesToUrlCsvPath $vol -PartsBooksDirectory $pbd
+    }
+
+    $namesFile = Join-Path $BookDir 'SectionNames.txt'
+    if (-not (Test-Path $namesFile)) { return $map }
+
+    # Cache by path + version so repeated viewer opens cost nothing.
+    if (-not $script:pmSectionNameCache) { $script:pmSectionNameCache = @{} }
+    try { $stamp = (Get-Item $namesFile).LastWriteTimeUtc.Ticks } catch { $stamp = 0 }
+    $cacheKey = "$namesFile|$stamp"
+    if ($script:pmSectionNameCache.ContainsKey($cacheKey)) { return $script:pmSectionNameCache[$cacheKey] }
+
+    foreach ($line in (Get-Content -Path $namesFile -ErrorAction SilentlyContinue)) {
+        if ("$line" -match '^Section\s+(\d+)\s*[-:]?\s*(.*)$') {
+            $map["Section $($Matches[1])"] = "$($Matches[2])".Trim()
+        }
+    }
+    $script:pmSectionNameCache[$cacheKey] = $map
+    if ($script:pmSectionNameCache.Count -gt 200) {
+        $script:pmSectionNameCache = @{ $cacheKey = $map }   # prune old versions
+    }
+    return $map
+}
+
 function Get-PmBookSectionSheets {
     # Builds the {Name, Headers, Rows} sheet shape for every CombinedSections
     # CSV of a parts book — the exact data the .xlsx workbooks mirror.  This
@@ -2457,6 +2602,11 @@ function Get-PmBookSectionSheets {
     $files = @(Get-ChildItem -Path $dir -Filter 'Section *.csv' -File |
         Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
 
+    # Section display names come from config (SectionMap, written at download
+    # time) or the legacy SectionNames.txt — see Get-PmBookSectionNames.
+    # Viewer tabs show "Section 3 - <name>".
+    $sectionNames = Get-PmBookSectionNames -BookName $BookName -BookDir $bookDir
+
     foreach ($f in $files) {
         $headers = $null
         $rows = New-Object System.Collections.Generic.List[object[]]
@@ -2480,8 +2630,13 @@ function Get-PmBookSectionSheets {
         } catch {
             Write-Log "Get-PmBookSectionSheets: $($f.Name) read failed — $($_.Exception.Message)"
         }
+        $key = $f.BaseName
+        $display = $key
+        if ($sectionNames.ContainsKey($key) -and $sectionNames[$key]) {
+            $display = "$key - $($sectionNames[$key])"
+        }
         [void]$sheets.Add([pscustomobject]@{
-            Name    = $f.BaseName
+            Name    = $display
             Headers = $(if ($headers) { $headers } else { @('(malformed)') })
             Rows    = $rows
             Empty   = ($rows.Count -eq 0)
@@ -2572,9 +2727,13 @@ function Show-PmBookTableViewer {
     $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 
     # Dock order: Fill first, then Bottom, then Top LAST.
+    # Single-row tabs: WinForms stacks MULTILINE tab rows bottom-up (the
+    # newest row is inserted ABOVE the previous one), so a multi-row strip
+    # cannot be shown in row-major order.  Navigation for books with many
+    # sections happens through the ordered Section selector in the toolbar.
     $tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Dock = 'Fill'
-    $tabs.Multiline = $true
+    $tabs.Multiline = $false
     $tabs.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $form.Controls.Add($tabs)
 
@@ -2622,6 +2781,7 @@ function Show-PmBookTableViewer {
             if ($fresh.Count -gt 0) {
                 $tabs.TabPages.Clear()
                 Add-PmSheetTabs -Tabs $tabs -Sheets $fresh -StatusLabel $status -GridDecorator $gridDecorator
+                Update-PmSectionSelector -Combo $cmbSection -Sheets $fresh
             }
         } catch {
             [System.Windows.Forms.MessageBox]::Show("Reload failed: $($_.Exception.Message)", "Parts Book", "OK", "Error")
@@ -2653,10 +2813,27 @@ function Show-PmBookTableViewer {
             $prCsv = Get-ChildItem -Path $script:config.PartsRoomDirectory -Filter '*.csv' -File -ErrorAction SilentlyContinue |
                      Select-Object -First 1 -ExpandProperty FullName
             $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $prCsv -PartsBookName (Sanitize-BookFolderName $BookName)
+
+            # One-time migration: persist section names into Config.json so
+            # the legacy SectionNames.txt file is no longer needed.
+            try {
+                $cfgNow = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+                $bpEntry = if ($cfgNow -and $cfgNow.Books) { $cfgNow.Books.PSObject.Properties[$BookName] } else { $null }
+                if ($bpEntry -and -not $bpEntry.Value.PSObject.Properties['SectionMap']) {
+                    $map = New-PmSectionMapFromNamesFile -Path (Join-Path $bookDir 'SectionNames.txt')
+                    if ($map.Count -gt 0) {
+                        $bpEntry.Value | Add-Member -NotePropertyName SectionMap -NotePropertyValue $map -Force
+                        Save-PmConfig
+                        Write-Log "Book rebuild: persisted SectionMap for '$BookName' ($($map.Count) section(s)) into Config.json"
+                    }
+                }
+            } catch { Write-Log "Book rebuild: SectionMap persist skipped — $($_.Exception.Message)" }
+
             $fresh = @(Get-PmBookSectionSheets -BookName $BookName -VolumesToUrlCsvPath $VolumesToUrlCsvPath -BookDirectory $BookDirectory)
             if ($fresh.Count -gt 0) {
                 $tabs.TabPages.Clear()
                 Add-PmSheetTabs -Tabs $tabs -Sheets $fresh -StatusLabel $status -GridDecorator $gridDecorator
+                Update-PmSectionSelector -Combo $cmbSection -Sheets $fresh
             }
             Write-Log "Book rebuild: $BookName — figures converted=$converted failed=$failed, sections=$($fresh.Count)"
             [System.Windows.Forms.MessageBox]::Show(
@@ -2699,12 +2876,48 @@ function Show-PmBookTableViewer {
         try { Set-PmGridFilter -TabControl $tabs -Text "$($txtFind.Text)" -StatusLabel $status } catch { }
     }.GetNewClosure())
 
+    # Ordered section selector — the reliable way to jump between sections of
+    # a book with many sections (the tab strip stays a single ordered row).
+    $lblSection = New-Object System.Windows.Forms.Label
+    $lblSection.Text = "Section:"
+    $lblSection.AutoSize = $true
+    $lblSection.Margin = New-Object System.Windows.Forms.Padding(10, 8, 2, 0)
+    $lblSection.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
+    $toolbar.Controls.Add($lblSection)
+
+    $cmbSection = New-Object System.Windows.Forms.ComboBox
+    $cmbSection.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cmbSection.Width = 320
+    $cmbSection.Margin = New-Object System.Windows.Forms.Padding(0, 3, 6, 0)
+    $toolbar.Controls.Add($cmbSection)
+
+    $cmbSection.Add_SelectedIndexChanged({
+        try {
+            if ($cmbSection.SelectedIndex -ge 0 -and $cmbSection.SelectedIndex -lt $tabs.TabPages.Count -and
+                $tabs.SelectedIndex -ne $cmbSection.SelectedIndex) {
+                $tabs.SelectedIndex = $cmbSection.SelectedIndex
+            }
+        } catch { }
+    }.GetNewClosure())
+    $tabs.Add_SelectedIndexChanged({
+        try {
+            if ($cmbSection.SelectedIndex -ne $tabs.SelectedIndex -and
+                $tabs.SelectedIndex -ge 0 -and $tabs.SelectedIndex -lt $cmbSection.Items.Count) {
+                $cmbSection.SelectedIndex = $tabs.SelectedIndex
+            }
+        } catch { }
+    }.GetNewClosure())
+
     # ---- per-grid behavior: copy menu, clickable REF. links, View Figure --
     # The REF. column is rendered as a link (never shows the .csv suffix);
     # clicking it opens the figure HTML — for the row's own figure with that
     # row highlighted, and for "See Figure x-y" rows the referenced figure.
     $gridDecorator = {
         param($Grid, $SheetName)
+        # Attach the book context to the CONTROL itself.  Handlers then read
+        # the grid's Tag instead of relying on closure capture, which makes
+        # REF clicks work no matter how the window was created.
+        $Grid.Tag = @{ BookName = $BookName; BookDir = $bookDir }
         Add-PmGridCopyMenu -Grid $Grid -ExtraBuilder {
             param($Menu)
             $sep = New-Object System.Windows.Forms.ToolStripSeparator
@@ -2733,7 +2946,19 @@ function Show-PmBookTableViewer {
                         if ("$($Grid.Columns[$c].HeaderText)" -match '^NO\.?$') { $no = "$($Grid.Rows[$rowIdx].Cells[$c].Value)"; break }
                     }
                     if ($v -match '(?i)^\s*see\s') { $no = '' }   # pointer row: referenced figure, no highlight
-                    Open-PmBookFigure -BookName $BookName -BookDir $bookDir -FigureRef $v -No $no | Out-Null
+                    $tag = if ($Grid.Tag -is [hashtable]) { $Grid.Tag } else { @{ BookName = $BookName; BookDir = $bookDir } }
+                    Write-Log "Book figure menu: ref='$v' no='$no' book='$($tag.BookName)' dir='$($tag.BookDir)'"
+                    $refs = @(Get-PmFigureRefsFromCell $v)
+                    if ($refs.Count -gt 1) {
+                        # A cell can list several figures — let the technician choose.
+                        $pick = Show-PmFigurePicker -Title "Open Figures — $($tag.BookName)" -Figures $refs
+                        if ($null -eq $pick) { return }
+                        foreach ($r2 in @($pick)) {
+                            Open-PmBookFigure -BookName "$($tag.BookName)" -BookDir "$($tag.BookDir)" -FigureRef $r2 | Out-Null
+                        }
+                        return
+                    }
+                    Open-PmBookFigure -BookName "$($tag.BookName)" -BookDir "$($tag.BookDir)" -FigureRef $v -No $no | Out-Null
                 } catch {
                     Write-Log "Parts Book figure view failed: $($_.Exception.Message)"
                 }
@@ -2768,7 +2993,18 @@ function Show-PmBookTableViewer {
                     if ("$($s.Columns[$c].HeaderText)" -match '^NO\.?$') { $no = "$($s.Rows[$e.RowIndex].Cells[$c].Value)"; break }
                 }
                 if ($ref -match '(?i)^\s*see\s') { $no = '' }
-                Open-PmBookFigure -BookName $BookName -BookDir $bookDir -FigureRef $ref -No $no | Out-Null
+                $tag = if ($s.Tag -is [hashtable]) { $s.Tag } else { @{ BookName = $BookName; BookDir = $bookDir } }
+                Write-Log "Book REF click: ref='$ref' no='$no' book='$($tag.BookName)' dir='$($tag.BookDir)'"
+                $refs = @(Get-PmFigureRefsFromCell $ref)
+                if ($refs.Count -gt 1) {
+                    $pick = Show-PmFigurePicker -Title "Open Figures — $($tag.BookName)" -Figures $refs
+                    if ($null -eq $pick) { return }
+                    foreach ($r2 in @($pick)) {
+                        Open-PmBookFigure -BookName "$($tag.BookName)" -BookDir "$($tag.BookDir)" -FigureRef $r2 | Out-Null
+                    }
+                    return
+                }
+                Open-PmBookFigure -BookName "$($tag.BookName)" -BookDir "$($tag.BookDir)" -FigureRef $ref -No $no | Out-Null
             } catch {
                 Write-Log "Parts Book REF link failed: $($_.Exception.Message)"
             }
@@ -2776,6 +3012,7 @@ function Show-PmBookTableViewer {
     }.GetNewClosure()
 
     Add-PmSheetTabs -Tabs $tabs -Sheets $sheets -StatusLabel $status -GridDecorator $gridDecorator
+    Update-PmSectionSelector -Combo $cmbSection -Sheets $sheets
     $hdir     = Join-Path $bookDir 'HTML and CSV Files'
     $htmlN    = @(Get-ChildItem $hdir -Filter '*.html' -File -ErrorAction SilentlyContinue).Count
     $figCsvN  = @(Get-ChildItem $hdir -Filter 'Figure *.csv' -File -ErrorAction SilentlyContinue).Count
@@ -2850,6 +3087,19 @@ function Update-PmPartsBookButtons {
         try { Invoke-ResponsiveRefresh } catch { }
     }
     return $added
+}
+
+function Update-PmSectionSelector {
+    # Fills the ordered Section combo from the current sheet list (initial
+    # load, Reload and Rebuild all go through here).
+    param($Combo, $Sheets)
+    if ($null -eq $Combo) { return }
+    try {
+        $Combo.SelectedIndex = -1
+        $Combo.Items.Clear()
+        foreach ($s in @($Sheets)) { [void]$Combo.Items.Add("$($s.Name)") }
+        if ($Combo.Items.Count -gt 0) { $Combo.SelectedIndex = 0 }
+    } catch { }
 }
 
 function Add-PmSheetTabs {
@@ -3372,15 +3622,8 @@ function Get-SectionsForBook {
     $combinedDir = Join-Path $bookDir "CombinedSections"
     if (-not (Test-Path $combinedDir)) { return ,$out }
 
-    $sectionNames = @{}
-    $sectionNamesFile = Join-Path $bookDir "SectionNames.txt"
-    if (Test-Path $sectionNamesFile) {
-        foreach ($line in (Get-Content -Path $sectionNamesFile)) {
-            if ($line -match '^Section\s+(\d+)\s+(.*)$') {
-                $sectionNames["Section $($matches[1])"] = $line.Trim()
-            }
-        }
-    }
+    # Config SectionMap first, legacy SectionNames.txt as cached fallback.
+    $sectionNames = Get-PmBookSectionNames -BookName $BookName -BookDir $bookDir
 
     $files = Get-ChildItem -Path $combinedDir -Filter "Section *.csv" -File |
              Sort-Object -Property @{ Expression = {
@@ -3389,7 +3632,10 @@ function Get-SectionsForBook {
 
     foreach ($f in $files) {
         $key = $f.BaseName
-        $display = if ($sectionNames.ContainsKey($key)) { $sectionNames[$key] } else { $key }
+        $display = $key
+        if ($sectionNames.ContainsKey($key) -and $sectionNames[$key]) {
+            $display = "$key - $($sectionNames[$key])"
+        }
         $out += [PSCustomObject]@{ Key = $key; Display = $display; FilePath = $f.FullName }
     }
     return ,$out
@@ -5132,9 +5378,12 @@ function Show-PartsBookCreatorDialog {
                 # Register the book as soon as the tree is known, so it shows
                 # up on the Parts Books tab even if a later step fails (the
                 # view renders straight from the CSVs).
+                # SectionMap is persisted INTO Config.json here (download
+                # time) so readers never need the SectionNames.txt file.
                 $newBooks[(Get-BookKey $bookName)] = @{
                     VolumesToUrlCsvPath = $tree.VolumesToUrlPath
                     SectionNamesCsvPath = $tree.SectionNamesPath
+                    SectionMap          = (New-PmSectionMapFromNamesFile -Path $tree.SectionNamesPath)
                 }
 
                 # ---- 2. figures (per-figure failures are logged inside) ----
@@ -17273,8 +17522,12 @@ function Setup-SearchTab {
                 $safeFig = ($entry.Figure -replace '[^\w\-]', '_')
                 $tmpName = "$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html'
                 $tmpPath = Join-Path $tempDir $tmpName
+                # In-app drawing view (WebBrowser); the viewer's own
+                # "Open in Browser" button keeps the external option.
+                # BOM: the figure pages are UTF-8 with a legacy iso-8859-1
+                # meta tag — IE needs the BOM to pick UTF-8.
                 [System.IO.File]::WriteAllText(
-                    $tmpPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
+                    $tmpPath, $patched, (New-Object System.Text.UTF8Encoding($true)))
 
                 # In-app drawing view (WebBrowser); the viewer's own
                 # "Open in Browser" button keeps the external option.
