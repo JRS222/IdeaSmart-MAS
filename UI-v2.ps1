@@ -3069,7 +3069,13 @@ function Show-PmBookTableViewer {
                 if ("$($s.Columns[$e.ColumnIndex].HeaderText)" -notmatch '^REF\.?$') { return }
                 $v = "$($e.Value)"
                 if ($v -match '(?i)figure\s*\d+\s*-\s*\d+') {
-                    $e.Value = ($v -replace '\.csv$', '')
+                    $disp = ($v -replace '\.csv$', '')
+                    # Books merged before the converter fix contain glued
+                    # refs ("See Figure 18-1Figure 18-2"); separate them for
+                    # display so the cell reads "See Figure 18-1 | Figure 18-2".
+                    $disp = $disp -replace '\s*\|\s*', ' | '
+                    $disp = [regex]::Replace($disp, '(?i)(figure\s*\d+\s*-\s*\d+)(?=figure\s*\d+\s*-\s*\d+)', '$1 | ')
+                    $e.Value = $disp.Trim()
                     $e.CellStyle.ForeColor = [System.Drawing.Color]::FromArgb(0, 102, 204)
                     $e.CellStyle.Font = New-Object System.Drawing.Font($s.Font.FontFamily, $s.Font.Size, [System.Drawing.FontStyle]::Underline)
                 }
@@ -4192,6 +4198,13 @@ function Convert-HtmlFigureToCsv {
         $cleanCells = @()
         foreach ($cm in $cellMatches) {
             $text = $cm.Groups[1].Value
+            # Line / block boundaries become a visible separator BEFORE tags
+            # are stripped, otherwise a multi-value cell (the REF. cell of a
+            # part that appears in several figures) runs together as
+            # "See Figure 18-1Figure 18-2Figure 18-3".  The merge and the book
+            # view expect "Figure 18-1 | Figure 18-2".
+            $text = [regex]::Replace($text, '(?is)<br\s*/?>', ' | ')
+            $text = [regex]::Replace($text, '(?is)</(?:div|p|li|tr|td|th|h[1-6])\s*>', ' | ')
             $text = [regex]::Replace($text, '(?is)<[^>]+>', '')
             $text = $text -replace '&nbsp;', ' '
             $text = $text -replace '&amp;',  '&'
@@ -4200,6 +4213,9 @@ function Convert-HtmlFigureToCsv {
             $text = $text -replace '&quot;', '"'
             $text = $text -replace '&#39;',  "'"
             $text = ($text -replace '\s+', ' ').Trim()
+            # collapse "/ | / | /" runs and trim stray separators
+            $text = $text -replace '(\s*\|\s*)+', ' | '
+            $text = $text -replace '^[\s|]+|[\s|]+$', ''
             $cleanCells += '"' + ($text -replace '"', '""') + '"'
         }
 
