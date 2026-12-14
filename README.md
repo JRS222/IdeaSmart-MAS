@@ -213,6 +213,64 @@ anything throws.
 580 ms warm and 709 ms DataTable build before → **125 ms cold / 13 ms warm**; 90 ms tabs);
 `Add-PmSheetTabs` builds DataTables through `PmSheetBuilder.ToDataTable`; `PmCsvReader.ReadFile`
 delegates to the C# CSV reader (the PS class remains for callers that reference it).
+### Offline install test: the LAN mock server (`PmMockServer`)
+
+> **Test build notice:** this branch's `UI-v2.ps1` defaults every network base to a
+> local mock of the USPS hosts (`$script:pmDefaultServerBase = 'http://192.168.1.155:8765'`),
+> so a **naked install** on another PC on this LAN can download parts-room pages, book
+> lists, handbook trees and figure pages without the USPS intranet. Set the overrides
+> below (or `PmServer.production.json`) to go back to the real hosts.
+
+`tools\PmMockServer\server.py` (Python 3, no packages) serves the data already
+downloaded on this PC (`PartsMgmt`), reproducing the exact endpoints the app calls:
+
+| Route | Serves | Used by |
+|---|---|---|
+| `GET /apps/phbk/index.php?msbookno=N&volno=V` | sections list | Parts Book Creator: handbook tree |
+| `POST /apps/phbk/content/build_Tree_sections.php` | sections list (fallback path) | " |
+| `POST /apps/phbk/ajax/section_figures.php` | figures for one section | " |
+| `GET /apps/phbk/content/printfigandtable.php?...` | the real figure HTML page | figure download |
+| `GET /pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=ID` | stockroom page (BROCKTON saved HTML; the 3 same-day sites synthesized from their CSVs) | Update Parts Room / Same Day |
+| `GET /pemarsnp/nm_national_stock.stockroom_criteria` | sites `<select>` (296) | Settings → Regenerate Sites List |
+| `GET /apps/mtsc/index.php` | books `<select>` (96) | Settings → Regenerate Parts Volumes List |
+
+Start it on the hosting PC (this PC):
+
+```powershell
+python tools\PmMockServer\server.py --root "<...>\PartsMgmt" --port 8765
+# or the launcher next to the script: PmMockServer\start-server.cmd
+```
+
+From the test PC open `http://192.168.1.155:8765/` in a browser to confirm
+reachability. The hosting PC's firewall must allow TCP 8765 (and/or `python.exe`)
+for the active network profile — on a Private network:
+
+```powershell
+New-NetFirewallRule -DisplayName "PmMockServer 8765" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Private,Domain
+```
+
+**Naked-install steps on the test PC** — only `UI-v2.ps1` needs to be copied:
+
+1. Run `UI-v2.ps1` → Installation Setup wizard → choose a data root (a blank CSV
+   source folder is fine; the lists are fetched next).
+2. Settings → Installation → **Regenerate Sites List** (296 sites) and
+   **Regenerate Parts Volumes List** (96 books).
+3. Actions → **Update Parts Room** → pick a site (e.g. BROCKTON PDC, MA) → 10,921 rows.
+4. Actions → **Add Parts Book** → pick handbooks (e.g. MS-141) → tree + figure pages
+   come from the mock, then merge + `BookData.json` are built automatically.
+5. Optional: Actions → **Add Same Day Parts Room** (BOSTON PDC / CENTRAL MASS PDC /
+   PROVIDENCE PDC are served by the mock).
+
+**Override order** (first match wins): env var `PM_<Name>` (e.g. `PM_MtscBaseUrl`,
+`PM_EmarsOrigin`, `PM_SitesListEndpointUrl`, `PM_PartsVolumesEndpointUrl`) →
+`PmServer.json` next to the script → `Config.json` top-level key → `WorkTracking.<Name>`
+→ built-in default. To switch back to production hosts, copy `PmServer.production.json`
+over `PmServer.json` (for an existing config also change `EmarsOrigin` in Settings),
+or blank `$script:pmDefaultServerBase` in the script.
+
+Mock limits: only the 18 books and 4 stockroom sites present in the `PartsMgmt`
+data folder; no eDAC worksheet pages and no eCBM XML endpoints (work-order / PM
+features still need the real intranet).
 ### Known limitations on this branch
 
 - The **first** search of a session warms the per-book indexes (measured ~24 s on

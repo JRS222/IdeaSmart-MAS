@@ -1,0 +1,6 @@
+{
+  "MtscBaseUrl": "http://192.168.1.155:8765/apps/phbk",
+  "EmarsOrigin": "http://192.168.1.155:8765",
+  "SitesListEndpointUrl": "http://192.168.1.155:8765/pemarsnp/nm_national_stock.stockroom_criteria",
+  "PartsVolumesEndpointUrl": "http://192.168.1.155:8765/apps/mtsc/index.php"
+}

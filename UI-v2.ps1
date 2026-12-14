@@ -2361,6 +2361,10 @@ public static class PmBookMerger
                 }
             }
 
+            // A section whose figures carry no parts rows (schematics, cover
+            // pages) gets no CSV at all — matches a shipped install, which has
+            // no empty tab for those sections.
+            if (outRows.Count == 0) { secIdx++; continue; }
             if (outHeaders == null) { outHeaders = new List<string>(PmHtmlTable.FigureHeaders); outHeaders.Add("Location"); outHeaders.Add("QTY"); }
             string sectionFile = Path.Combine(combinedDir, "Section " + figNum + ".csv");
             StringBuilder sb = new StringBuilder();
@@ -2897,6 +2901,83 @@ function Invoke-PmHttpPost {
     return $resp.Content
 }
 
+# ---- Network base overrides (mock / offline server, see README) --------------
+# Resolution order for every override: env var PM_<Name>  ->  PmServer.json next
+# to the script  ->  Config.json top-level key  ->  WorkTracking key  ->  default.
+#
+# TEST BUILD (feature/html-source-backend, offline-install test): the defaults
+# below point at the PmMockServer running on the LAN host 192.168.1.155:8765, so
+# a naked install downloads from it with no configuration at all.  To go back to
+# the production USPS hosts, set the four values in PmServer.json (see
+# PmServer.production.json) or the PM_* environment variables.
+$script:pmDefaultServerBase = 'http://192.168.1.155:8765'
+
+function Get-PmServerSidecar {
+    $path = Join-Path $PSScriptRoot 'PmServer.json'
+    if (-not (Test-Path $path)) { return $null }
+    try {
+        $stamp = (Get-Item $path).LastWriteTimeUtc.Ticks
+        if ($script:pmServerSidecar -and $script:pmServerSidecar.Stamp -eq $stamp) { return $script:pmServerSidecar.Data }
+        $data = Get-Content -Path $path -Raw | ConvertFrom-Json
+        $script:pmServerSidecar = @{ Stamp = $stamp; Data = $data }
+        return $data
+    } catch { return $null }
+}
+
+function Get-PmServerSetting {
+    param([string]$Name)
+    $envVal = [Environment]::GetEnvironmentVariable("PM_$Name")
+    if (-not [string]::IsNullOrWhiteSpace($envVal)) { return $envVal.Trim() }
+    $sc = Get-PmServerSidecar
+    if ($sc -and $sc.PSObject.Properties[$Name]) {
+        $v = "$($sc.$Name)".Trim()
+        if ($v) { return $v }
+    }
+    $cfg = if ($global:PMConfig) { $global:PMConfig } elseif ($script:config) { $script:config } else { $null }
+    if ($cfg) {
+        $p = $cfg.PSObject.Properties[$Name]
+        if ($p -and -not [string]::IsNullOrWhiteSpace("$($p.Value)")) { return "$($p.Value)".Trim() }
+        if ($cfg.WorkTracking -and $cfg.WorkTracking.PSObject.Properties[$Name]) {
+            $w = "$($cfg.WorkTracking.$Name)".Trim()
+            if ($w) { return $w }
+        }
+    }
+    return ''
+}
+
+function Get-PmMtscBaseUrl {
+    # Parts-handbook viewer base (tree + figure pages).
+    # Default for this test build: the local mock server (see above).
+    $b = Get-PmServerSetting -Name 'MtscBaseUrl'
+    $fallback = if ($script:pmDefaultServerBase) { "$($script:pmDefaultServerBase)/apps/phbk" } else { 'https://www1.mtsc.usps.gov/apps/phbk' }
+    if (-not $b) { $b = $fallback }
+    return $b.TrimEnd('/')
+}
+
+function Get-PmEmarsOrigin {
+    # eMARS origin for stockroom pages and eCBM endpoints.
+    # Default for this test build: the local mock server (see above).
+    $o = Get-PmServerSetting -Name 'EmarsOrigin'
+    $fallback = if ($script:pmDefaultServerBase) { $script:pmDefaultServerBase } else { 'http://emarssu3.eng.usps.gov' }
+    if (-not $o) { $o = $fallback }
+    return $o.TrimEnd('/')
+}
+
+function Resolve-PmMtscUrl {
+    # Rewrites production MTSC figure URLs (Volumes-to-URL.csv, existing
+    # installs) to the configured base when an override is active.
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $Url }
+    $base = Get-PmMtscBaseUrl
+    $default = 'https://www1.mtsc.usps.gov/apps/phbk'
+    if ($base -ne $default) {
+        $u = "$Url".Trim()
+        if ($u.StartsWith($default, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $base + $u.Substring($default.Length)
+        }
+    }
+    return $Url
+}
 function Resolve-RelativeUrl {
     param([string]$Base, [string]$Relative)
     if ([string]::IsNullOrWhiteSpace($Relative)) { return $null }
@@ -3013,7 +3094,7 @@ function New-DefaultConfigObject {
             PmChecklistsDirectory      = 'Work Tracking/PM Checklists'
             ReportsDirectory           = 'Work Tracking/Reports'
             eDacUrl                    = ''
-            EmarsOrigin                = 'http://emarssu3.eng.usps.gov'
+            EmarsOrigin                = $(if ($script:pmDefaultServerBase) { $script:pmDefaultServerBase } else { 'http://emarssu3.eng.usps.gov' })
             EmarsUser                  = ''
             EmarsSite                  = ''
             EmarsSubsite               = '01'
@@ -7012,9 +7093,10 @@ function ConvertFrom-PartsBookTree {
             }
 
             $sectionData += [PSCustomObject]@{
-                Number  = [int]$sectionNo
-                Name    = $secName
-                Figures = $figures
+                Number   = [int]$sectionNo
+                Name     = $secName
+                BareName = $secText
+                Figures  = $figures
             }
         }
 
@@ -7032,7 +7114,7 @@ function ConvertFrom-PartsBookTree {
             })
 
             foreach ($fig in $orderedFigs) {
-                $url = "https://www1.mtsc.usps.gov/apps/phbk/content/printfigandtable.php?msbookno=$msBookNo&volno=$volume&secno=$($sec.Number)&figno=$($fig.Figno)&viewerflag=d&layout=L11"
+                $url = "$(Get-PmMtscBaseUrl)/content/printfigandtable.php?msbookno=$msBookNo&volno=$volume&secno=$($sec.Number)&figno=$($fig.Figno)&viewerflag=d&layout=L11"
                 "$($fig.Figno),`"$($fig.Name)`",$($sec.Number),$msBookNo,$volume,$url" |
                     Out-File -FilePath $volumesToUrlPath -Encoding UTF8 -Append
                 $figCount++
@@ -7042,7 +7124,9 @@ function ConvertFrom-PartsBookTree {
         # Section names now live in Config.json (SectionMap) — no text file.
         $sectionMap = [ordered]@{}
         foreach ($sec in $sectionData) {
-            if ("$($sec.Name)" -and "$($sec.Number)") { $sectionMap["Section $($sec.Number)"] = "$($sec.Name)".Trim() }
+            # Bare section name: the viewer renders "Section N - <name>" itself,
+            # and existing SectionNames.txt-derived maps store the bare name too.
+            if ("$($sec.BareName)" -and "$($sec.Number)") { $sectionMap["Section $($sec.Number)"] = "$($sec.BareName)".Trim() }
         }
 
         return [PSCustomObject]@{
@@ -7096,7 +7180,7 @@ function ConvertFrom-PartsBookTreeFallback {
         foreach ($fm in $figMatches) {
             $figno = "$sectionNo-$($fm.Groups[1].Value)"
             $cleanFigName = ($fm.Groups[2].Value -replace "^\d+-\d+\s+", "")
-            $url = "https://www1.mtsc.usps.gov/apps/phbk/content/printfigandtable.php?msbookno=$msBookNo&volno=$volume&secno=$sectionNo&figno=$figno&viewerflag=d&layout=L11"
+            $url = "$(Get-PmMtscBaseUrl)/content/printfigandtable.php?msbookno=$msBookNo&volno=$volume&secno=$sectionNo&figno=$figno&viewerflag=d&layout=L11"
             "$figno,`"$cleanFigName`",$sectionNo,$msBookNo,$volume,$url" |
                 Out-File -FilePath $volumesToUrlPath -Encoding UTF8 -Append
             $figCount++
@@ -7175,7 +7259,7 @@ function Get-PartsBookTreeFromWeb {
         [int]$TimeoutSec = 30
     )
 
-    $phbkBase = 'https://www1.mtsc.usps.gov/apps/phbk'
+    $phbkBase = Get-PmMtscBaseUrl
 
     # 1. Sections — index page first, then the AJAX tree builder as fallback.
     $sections = @()
@@ -7262,7 +7346,7 @@ function Export-PartsBookFigures {
             -Book $BookName
 
         $figno = "$($row.'Figure No.')" -replace '[^\w\d-]', '_'
-        $url   = "$($row.URL)"
+        $url   = Resolve-PmMtscUrl -Url "$($row.URL)"
         if ([string]::IsNullOrWhiteSpace($url)) { continue }
 
         $htmlPath = Join-Path $htmlCsvDir "Figure $figno.html"
@@ -7940,7 +8024,7 @@ function Show-PartsBookCreatorDialog {
                         Write-Log "Parts Book Creator: auto-fetched tree for $bookName"
                     } catch {
                         Write-Log "Parts Book Creator: tree auto-fetch failed for $bookName — $($_.Exception.Message); falling back to manual paste"
-                        $url = "https://www1.mtsc.usps.gov/apps/phbk/index.php?msbookno=$($row.'MS Book No')&volno=$($row.Volume)"
+                        $url = "$(Get-PmMtscBaseUrl)/index.php?msbookno=$($row.'MS Book No')&volno=$($row.Volume)"
                         Start-Process $url
                         $html = Get-PartsBookTreeHtml -BookName $bookName
                     }
@@ -8064,7 +8148,7 @@ function Update-SinglePartsRoomFromUrl {
         New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
     }
     $htmlFilePath = Join-Path $targetDir "$SiteName.html"
-    $url = "http://emarssu3.eng.usps.gov/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$SiteID&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
+    $url = "$(Get-PmEmarsOrigin)/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$SiteID&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
 
     # 1. Download fresh HTML
     try {
@@ -9494,12 +9578,9 @@ function New-PartsVolumesCsv {
 function Get-PartsVolumesCsvFromWeb {
     param([Parameter(Mandatory)][string]$TargetPath)
 
-    $override = ''
-    if ($script:config.PSObject.Properties['PartsVolumesEndpointUrl']) {
-        $override = "$($script:config.PartsVolumesEndpointUrl)".Trim()
-    }
+    $override = Get-PmServerSetting -Name 'PartsVolumesEndpointUrl'
 
-    $baseUrl = 'https://www1.mtsc.usps.gov/apps/mtsc/index.php'
+    $baseUrl = if ($script:pmDefaultServerBase) { "$($script:pmDefaultServerBase)/apps/mtsc/index.php" } else { 'https://www1.mtsc.usps.gov/apps/mtsc/index.php' }
     $targetUrl = $baseUrl
     if ($override) { $targetUrl = $override }
     $html = Invoke-PmHttpGet -Url $targetUrl
@@ -9712,7 +9793,9 @@ function Show-PartsVolumesWizard {
 
     # ---- Manual paste fallback (existing flow, unchanged) ----
     try {
-        Start-Process "https://www1.mtsc.usps.gov/apps/mtsc/index.php#Doc&partssearch&0&NA"
+        $mtscAppBase = Get-PmServerSetting -Name 'PartsVolumesEndpointUrl'
+    if (-not $mtscAppBase) { $mtscAppBase = if ($script:pmDefaultServerBase) { "$($script:pmDefaultServerBase)/apps/mtsc/index.php" } else { 'https://www1.mtsc.usps.gov/apps/mtsc/index.php' } }
+    Start-Process "$mtscAppBase#Doc&partssearch&0&NA"
     } catch {
         Write-Log "Parts-Volumes wizard: could not open browser: $($_.Exception.Message)"
     }
@@ -9890,16 +9973,13 @@ function Get-SitesCsvFromCriteriaPage {
     # Automatic retrieval of the sites list.  Returns the row count, or throws.
     param([Parameter(Mandatory)][string]$TargetPath)
 
-    # Config override wins, if the user has hardcoded a discovered endpoint
-    $override = ''
-    if ($script:config.PSObject.Properties['SitesListEndpointUrl']) {
-        $override = "$($script:config.SitesListEndpointUrl)".Trim()
-    }
+    # Config / sidecar override (PmServer.json) wins, if one is configured.
+    $override = Get-PmServerSetting -Name 'SitesListEndpointUrl'
 
     $url = if ($override) {
         $override
     } else {
-        'http://emarssu3.eng.usps.gov/pemarsnp/nm_national_stock.stockroom_criteria'
+        "$(Get-PmEmarsOrigin)/pemarsnp/nm_national_stock.stockroom_criteria"
     }
 
     $html = Invoke-PmHttpGet -Url $url -UseDefaultCredentials
@@ -10021,7 +10101,7 @@ function Show-SitesWizard {
 
     # ---- Manual paste fallback (existing flow, unchanged) ----
     try {
-        Start-Process "http://emarssu3.eng.usps.gov/pemarsnp/nm_national_stock.stockroom_criteria"
+        Start-Process "$(Get-PmEmarsOrigin)/pemarsnp/nm_national_stock.stockroom_criteria"
     } catch {
         Write-Log "Sites wizard: could not open browser: $($_.Exception.Message)"
     }
@@ -10834,9 +10914,7 @@ function Get-EmarsSetting {
 
 function Get-EmarsBaseUrl {
     # eCBM lives under <origin>/pemars.
-    $origin = Get-EmarsSetting -Name 'EmarsOrigin'
-    if ([string]::IsNullOrWhiteSpace($origin)) { $origin = 'http://emarssu3.eng.usps.gov' }
-    return "$($origin.TrimEnd('/'))/pemars"
+    return "$(Get-PmEmarsOrigin)/pemars"
 }
 
 function Invoke-EmarsXmlGet {
@@ -21177,7 +21255,7 @@ function Update-PartsRoom {
     }
     
     # Construct the URL for the selected site
-    $url = "http://emarssu3.eng.usps.gov/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$selectedSiteID&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
+    $url = "$(Get-PmEmarsOrigin)/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$selectedSiteID&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
     Write-Log "URL for site ${selectedSiteName}: $url"
     
     # Download HTML content
@@ -21737,7 +21815,7 @@ function Add-SameDayPartsRoom {
             # Get site URL from Sites.csv
             $siteInfo = $sites | Where-Object { $_.'Site ID' -eq $SiteID }
             if ($siteInfo) {
-                $siteUrl = "http://emarssu3.eng.usps.gov/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$($SiteID)&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
+                $siteUrl = "$(Get-PmEmarsOrigin)/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$($SiteID)&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
 
                 if ($siteUrl) {
                     # Download HTML
