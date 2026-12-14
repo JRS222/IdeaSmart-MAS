@@ -2178,10 +2178,15 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
 
     function applyStockData(stock) {
         if (!stock || !stock.length) { return; }
-        var locMap = {}, qtyMap = {};
+
+        // A drawing can repeat an item number for two different parts, so keep
+        // an exact (NO.|STOCK NO.|PART NO.) index and a NO.-only fallback.
+        var byExact = {}, byNo = {};
         for (var li = 0; li < stock.length; li++) {
-            locMap[stock[li].no] = stock[li].loc;
-            qtyMap[stock[li].no] = stock[li].qty;
+            var s = stock[li];
+            var key = norm(s.no) + '|' + norm(s.stock) + '|' + norm(s.part);
+            byExact[key] = s;
+            if (!byNo[norm(s.no)]) { byNo[norm(s.no)] = s; }
         }
 
         var rows = document.getElementsByTagName('tr'), headerRow = null, partsTable = null;
@@ -2200,6 +2205,15 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
         if (partsTable.getAttribute('data-pm-stock') === '1') { return; }
         partsTable.setAttribute('data-pm-stock', '1');
 
+        // Column positions of STOCK NO. / PART NO. in the page's own header row.
+        var stockIdx = -1, partIdx = -1, noIdx = -1;
+        for (var hi = 0; hi < headerRow.cells.length; hi++) {
+            var ht = norm(headerRow.cells[hi].innerText || headerRow.cells[hi].textContent || '').toUpperCase();
+            if (ht === 'NO.' || ht === 'NO') { noIdx = hi; }
+            else if (ht.indexOf('STOCK NO') === 0) { stockIdx = hi; }
+            else if (ht.indexOf('PART NO') === 0) { partIdx = hi; }
+        }
+
         var originalCols = originalColsOf(partsTable, headerRow);
         cloneCell(headerRow, 'LOCATION', 'pm-loc');
         cloneCell(headerRow, 'QTY', 'pm-qty');
@@ -2216,12 +2230,22 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
                 cells[0].colSpan = total + 2;
                 continue;
             }
+            var cellAt = function (idx) {
+                if (idx >= 0 && idx < cells.length) { return norm(cells[idx].innerText || cells[idx].textContent || ''); }
+                return '';
+            };
             var no = norm(cells[0].innerText || cells[0].textContent || '');
             var isData = /^[0-9]{1,4}$/.test(no);
+            var stockNo = (stockIdx >= 0) ? cellAt(stockIdx) : '';
+            var partNo  = (partIdx >= 0) ? cellAt(partIdx) : '';
+            var hit = null;
+            if (isData) {
+                hit = byExact[no + '|' + stockNo + '|' + partNo] || byNo[no] || null;
+            }
             var fill = Math.max(0, originalCols - total);
             for (var f = 0; f < fill; f++) { cloneCell(tr, '', ''); }
-            cloneCell(tr, isData ? (locMap[no] || '') : '', 'pm-loc');
-            cloneCell(tr, isData ? (qtyMap[no] || '') : '', 'pm-qty');
+            cloneCell(tr, hit ? (hit.loc || '') : '', 'pm-loc');
+            cloneCell(tr, hit ? (hit.qty || '') : '', 'pm-qty');
         }
     }
 
@@ -2289,10 +2313,12 @@ function ConvertTo-PmJsStringArray {
 }
 
 function ConvertTo-PmStockJson {
-    # Stock objects { no; loc; qty } -> JS array literal.
+    # Stock entries -> JS array literal (no / stock / part / loc / qty).
     param($Stock)
     return (@($Stock) | Where-Object { $_ -and "$($_.no)" } | ForEach-Object {
         '{"no":"' + ([string]$_.no).Replace('\', '\\').Replace('"', '\"') +
+        '","stock":"' + ([string]$_.stock).Replace('\', '\\').Replace('"', '\"') +
+        '","part":"' + ([string]$_.part).Replace('\', '\\').Replace('"', '\"') +
         '","loc":"' + ([string]$_.loc).Replace('\', '\\').Replace('"', '\"') +
         '","qty":"' + ([string]$_.qty).Replace('\', '\\').Replace('"', '\"') + '"}'
     }) -join ','
@@ -2314,7 +2340,7 @@ function Test-PmFigureHtmlProcessed {
             [void]$fs.Read($buffer, 0, $tailLen)
         } finally { $fs.Dispose() }
         $tail = [System.Text.Encoding]::ASCII.GetString($buffer)
-        return ($tail -match 'pm-figure-view:2')
+        return ($tail -match 'pm-figure-view:3')
     } catch {
         return $false
     }
@@ -2348,12 +2374,15 @@ function Optimize-PmFigureHtmlFile {
             }
         }
         $text = [regex]::Replace($text, '(?is)<meta\s+[^>]*charset\s*=\s*"?\s*(?:iso-8859-1|latin-?1|windows-1252)\s*"?[^>]*>', '')
+        # Remove any previously injected figure-view block (older versions)
+        # so the file always carries exactly one, current block.
+        $text = [regex]::Replace($text, '(?is)<style>\s*tr\.pm-highlight-row.*?<!--\s*pm-figure-view:\d+\s*-->', '')
         $block = New-PmFigureHighlightHtml -RawHtml '' -Items @() -Stock @()
         # marker goes AFTER the block so the cheap tail check can see it
         if ($text -match '(?is)</body>') {
-            $text = [regex]::Replace($text, '(?is)</body>', "$block`r`n<!-- pm-figure-view:2 -->`r`n</body>", 1)
+            $text = [regex]::Replace($text, '(?is)</body>', "$block`r`n<!-- pm-figure-view:3 -->`r`n</body>", 1)
         } else {
-            $text = $text + "`r`n" + $block + "`r`n<!-- pm-figure-view:2 -->"
+            $text = $text + "`r`n" + $block + "`r`n<!-- pm-figure-view:3 -->"
         }
         [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding($true)))
         return 'processed'
@@ -2444,10 +2473,13 @@ function Get-PmFigureTitle {
 }
 
 function Get-PmFigureStockInfo {
-    # NO. -> local stock Location + QTY for one figure, taken from the merged
-    # section data (CombinedSections\Section N.csv, whose rows carry the
-    # Location/QTY columns matched against the parts-room CSV).  Cached per
-    # section file version.  Returns objects: { no; loc; qty }.
+    # Local stock (Location + QTY) for the rows of ONE figure, taken from the
+    # book's merged section data (CombinedSections\Section N.csv, whose rows
+    # carry the Location/QTY columns matched against the parts-room CSV).
+    # Returns one entry per distinct (NO., STOCK NO., PART NO.) — a drawing can
+    # repeat an item number for two different parts, so callers must match on
+    # the stock/part identity when possible, not on NO. alone.
+    # Cached per section-file version.
     param([string]$BookDir, [string]$BookName = '', [string]$FigureRef = '')
 
     $out = @()
@@ -2463,27 +2495,25 @@ function Get-PmFigureStockInfo {
     $cacheKey = "$secFile|$figKey|$stamp"
     if ($script:pmFigStockCache.ContainsKey($cacheKey)) { return $script:pmFigStockCache[$cacheKey] }
 
-    $map = [ordered]@{}
+    $seen = @{}
     try {
         foreach ($row in @(Import-Csv -Path $secFile)) {
             $ref = "$($row.'REF.')"
             if ($ref -and $ref -notmatch [regex]::Escape($figKey)) { continue }
-            $no  = "$($row.'NO.')".Trim()
-            $loc = "$($row.'Location')".Trim()
-            $qty = "$($row.'QTY')".Trim()
+            $no    = "$($row.'NO.')".Trim()
             if (-not $no) { continue }
-            if ($map.Contains($no)) {
-                if ($loc -and $map[$no].loc -notmatch [regex]::Escape($loc)) { $map[$no].loc = "$($map[$no].loc) / $loc" }
-                if ($qty -and $qty -ne $map[$no].qty) { $map[$no].qty = "$($map[$no].qty) / $qty" }
-            } elseif ($loc -or $qty) {
-                $map[$no] = [pscustomobject]@{ loc = $loc; qty = $qty }
-            }
+            $stock = "$($row.'STOCK NO.')".Trim()
+            $part  = "$($row.'PART NO.')".Trim()
+            $loc   = "$($row.'Location')".Trim()
+            $qty   = "$($row.'QTY')".Trim()
+            if (-not $loc -and -not $qty) { continue }
+            $key = "$no|$stock|$part"
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $out += [pscustomobject]@{ no = $no; stock = $stock; part = $part; loc = $loc; qty = $qty }
         }
     } catch {
         Write-Log "Get-PmFigureStockInfo: read failed for '$secFile' — $($_.Exception.Message)"
-    }
-    foreach ($k in $map.Keys) {
-        $out += [pscustomobject]@{ no = "$k"; loc = "$($map[$k].loc)"; qty = "$($map[$k].qty)" }
     }
     $script:pmFigStockCache[$cacheKey] = $out
     if ($script:pmFigStockCache.Count -gt 60) { $script:pmFigStockCache = @{ $cacheKey = $out } }
@@ -19826,5 +19856,6 @@ Show-MainForm
 Write-Log "Application closed"
 # Persist any buffered log lines (Write-Log is now batched).
 Flush-PmLog
+
 
 
