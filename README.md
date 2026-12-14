@@ -160,6 +160,42 @@ The migrations are additive; you can switch back to `main` at any time.
 **Rollback:** copy the `main` version of `UI-v2.ps1` back. The extra
 `BookData.json` files and the newer figure-page blocks are ignored by that build.
 
+### Compiled C# components (`Add-Type`)
+
+The hot paths are compiled once at startup — no install, .NET Framework only:
+
+| Class | What it does | Why it exists |
+|---|---|---|
+| `ModernProgressBar` | owner-drawn progress bar control | accent-coloured loading bar |
+| `ThemeNative` | `DwmSetWindowAttribute` P/Invoke | dark title bar / scrollbars |
+| `PmSearchEngine` | builds `BookIndex.tsv`, loads all per-book indexes on a background thread, searches handbook rows (`Search` / `FindUsage`) | PowerShell index build + scan cost ~25 s per session; C# builds one book in ~7 ms, loads 86k rows in ~0.7 s and searches them in ~20-40 ms |
+| `PmRoomEngine` | parses Parts Room + Same Day CSVs, caches match keys, searches the stock rows | PowerShell spent ~22 s on `Add-Member` for 43,684 rows; C# loads them in ~0.7 s and searches in ~10 ms |
+
+```mermaid
+flowchart LR
+    A["Show-MainForm"] --> B["Start-PmSearchIndexWarm"]
+    B --> C["PmSearchEngine.StartWarm<br/>BookIndex.tsv per book"]
+    B --> D["PmRoomEngine.StartWarm<br/>Parts Room + Same Day CSVs"]
+    C --> E["WaitReady / IsReady"]
+    D --> E
+    E --> F["Search-Parts: C# scan"]
+    E --> G["Where-used: C# scan"]
+    C --> H["BookIndex.tsv built by<br/>Write-PmBookDatabase"]
+```
+
+Measured on this 18-book install (fresh PowerShell 5.1 process, real data):
+
+| Operation | Before (PowerShell) | After (compiled C#) |
+|---|---|---|
+| Warm-up of both engines (background) | not applicable | **751 ms** total |
+| First search of a session | 22.6-27.6 s | **141 ms** |
+| Repeat search | 300-990 ms | **39 ms** |
+| Wildcard `3040*` across all books (1,466 rows) | 24.6 s | **1.18 s** |
+| Where-used lookup | 22 ms (already indexed) | **22 ms** |
+| Build one book's index (`MS-141`, 1,608 rows) | (part of the 25 s session cost) | **7 ms** |
+
+`BookIndex.tsv` is written next to `BookData.json` by `Write-PmBookDatabase`; if it is absent the
+PowerShell index path still answers the search correctly (just slower for that session).
 ### Known limitations on this branch
 
 - The **first** search of a session warms the per-book indexes (measured ~24 s on

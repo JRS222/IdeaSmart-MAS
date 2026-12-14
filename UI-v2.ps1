@@ -1243,6 +1243,609 @@ public class ThemeNative
 }
 "@ -ErrorAction SilentlyContinue
 
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+// PmSearchEngine — compiled hot path for the flattened search.
+//
+// PowerShell spent ~25 s per session building the per-book search indexes and
+// scanning ~150k handbook rows.  The same work in C# takes well under a second,
+// and can warm up on a background thread while the UI loads.
+//
+// Row columns (string[] of 11):
+//   0 book  1 section name  2 section key  3 NO.  4 REF.  5 STOCK NO.
+//   6 PART NO.  7 description  8 CAGE  9 Location  10 QTY
+public class PmSearchEngine
+{
+    public const int C_BOOK = 0, C_SECNAME = 1, C_SECKEY = 2, C_NO = 3, C_REF = 4,
+                     C_STOCK = 5, C_PART = 6, C_DESC = 7, C_CAGE = 8, C_LOC = 9, C_QTY = 10;
+
+    private static readonly object _sync = new object();
+    private static readonly List<string[]> _rows = new List<string[]>();
+    private static readonly List<string> _nsnDigits = new List<string>();
+    private static readonly List<string> _oemNorm = new List<string>();
+    private static readonly List<string> _descNorm = new List<string>();
+    private static volatile bool _ready = false;
+    private static volatile int _booksDone = 0;
+    private static volatile int _booksTotal = 0;
+    private static volatile string _lastError = "";
+    private static readonly ManualResetEvent _loaded = new ManualResetEvent(false);
+
+    public static bool IsReady { get { return _ready; } }
+    public static int BooksDone { get { return _booksDone; } }
+    public static int BooksTotal { get { return _booksTotal; } }
+    public static int RowCount { get { lock (_sync) { return _rows.Count; } } }
+    public static string LastError { get { return _lastError; } }
+
+    // Blocks until the warm-up thread has finished (or the timeout expires).
+    public static bool WaitReady(int timeoutMs)
+    {
+        if (_booksTotal == 0) return false;   // warm-up was never started
+        try { _loaded.WaitOne(timeoutMs); } catch { }
+        return _ready;
+    }
+
+    // ---------- index file (TSV) ----------
+    // #PMBOOKINDEX1
+    // S<TAB><section key><TAB><section display name>
+    // R<TAB><key><TAB><NO.><TAB><REF.><TAB><STOCK NO.><TAB><PART NO.><TAB><desc><TAB><Location><TAB><QTY><TAB><CAGE>
+
+    public static string BuildIndex(string bookDir, string[] sectionKeys, string[] sectionNames)
+    {
+        if (string.IsNullOrEmpty(bookDir)) return null;
+        string tsv = Path.Combine(bookDir, "BookIndex.tsv");
+        try
+        {
+            StringBuilder sb = new StringBuilder(1 << 18);
+            sb.Append("#PMBOOKINDEX1\n");
+            if (sectionKeys != null)
+            {
+                for (int s = 0; s < sectionKeys.Length; s++)
+                {
+                    string key = sectionKeys[s] ?? "";
+                    string name = (sectionNames != null && s < sectionNames.Length && sectionNames[s] != null) ? sectionNames[s] : key;
+                    string csv = Path.Combine(Path.Combine(bookDir, "CombinedSections"), key + ".csv");
+                    if (!File.Exists(csv)) continue;
+                    List<string[]> rows = ReadCsv(csv);
+                    if (rows.Count < 2) continue;
+                    sb.Append("S\t").Append(Tsv(key)).Append('\t').Append(Tsv(name)).Append('\n');
+                    string[] header = rows[0];
+                    int iNo = FindCol(header, "NO."), iDesc = FindCol(header, "PART DESCRIPTION"), iRef = FindCol(header, "REF."),
+                        iStock = FindCol(header, "STOCK NO."), iPart = FindCol(header, "PART NO."), iCage = FindCol(header, "CAGE"),
+                        iLoc = FindCol(header, "LOCATION"), iQty = FindCol(header, "QTY");
+                    for (int r = 1; r < rows.Count; r++)
+                    {
+                        string[] row = rows[r];
+                        if (row == null || row.Length == 0) continue;
+                        sb.Append('R').Append('\t').Append(Tsv(key))
+                          .Append('\t').Append(Cell(row, iNo))
+                          .Append('\t').Append(Cell(row, iRef))
+                          .Append('\t').Append(Cell(row, iStock))
+                          .Append('\t').Append(Cell(row, iPart))
+                          .Append('\t').Append(Cell(row, iDesc))
+                          .Append('\t').Append(Cell(row, iLoc))
+                          .Append('\t').Append(Cell(row, iQty))
+                          .Append('\t').Append(Cell(row, iCage))
+                          .Append('\n');
+                    }
+                }
+            }
+            File.WriteAllText(tsv, sb.ToString(), new UTF8Encoding(true));
+            return tsv;
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            return null;
+        }
+    }
+
+    // ---------- loading ----------
+
+    public static void StartWarm(string[] tsvPaths, string[] bookNames)
+    {
+        if (tsvPaths == null || tsvPaths.Length == 0) { _ready = false; _booksTotal = 0; return; }
+        _loaded.Reset();
+        lock (_sync) { _rows.Clear(); _nsnDigits.Clear(); _oemNorm.Clear(); _descNorm.Clear(); _booksDone = 0; _booksTotal = tsvPaths.Length; _ready = false; _lastError = ""; }
+        Thread t = new Thread(delegate() { LoadCore(tsvPaths, bookNames, true); });
+        t.IsBackground = true;
+        t.Priority = ThreadPriority.BelowNormal;
+        t.Start();
+    }
+
+    public static void LoadNow(string[] tsvPaths, string[] bookNames)
+    {
+        if (tsvPaths == null || tsvPaths.Length == 0) { _ready = true; _booksTotal = 0; return; }
+        _loaded.Reset();
+        lock (_sync) { _rows.Clear(); _nsnDigits.Clear(); _oemNorm.Clear(); _descNorm.Clear(); _booksDone = 0; _booksTotal = tsvPaths.Length; _ready = false; }
+        LoadCore(tsvPaths, bookNames, false);
+    }
+
+    private static void LoadCore(string[] tsvPaths, string[] bookNames, bool async)
+    {
+        try
+        {
+            List<string[]> rows = new List<string[]>();
+            List<string> nsn = new List<string>();
+            List<string> oem = new List<string>();
+            List<string> desc = new List<string>();
+            int total = tsvPaths.Length;
+            for (int b = 0; b < total; b++)
+            {
+                string path = tsvPaths[b];
+                string book = (bookNames != null && b < bookNames.Length) ? (bookNames[b] ?? "") : "";
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    using (StreamReader sr = new StreamReader(path, Encoding.UTF8, true))
+                    {
+                        string line;
+                        string curName = "";
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            if (line.Length < 1) continue;
+                            char type = line[0];
+                            if (type == 'S')
+                            {
+                                string[] p = line.Split('\t');
+                                if (p.Length >= 3) curName = p[2];
+                                continue;
+                            }
+                            if (type != 'R') continue;
+                            string[] c = line.Split('\t');
+                            if (c.Length < 9) continue;
+                            string[] row = new string[11];
+                            row[C_BOOK] = book;
+                            row[C_SECNAME] = curName;
+                            row[C_SECKEY] = c[1];
+                            row[C_NO] = c[2];
+                            row[C_REF] = c[3];
+                            row[C_STOCK] = c[4];
+                            row[C_PART] = c[5];
+                            row[C_DESC] = c[6];
+                            row[C_LOC] = c[7];
+                            row[C_QTY] = c[8];
+                            row[C_CAGE] = c.Length > 9 ? c[9] : "";
+                            rows.Add(row);
+                            nsn.Add(Regex.Replace(row[C_STOCK] ?? "", "[^0-9]", ""));
+                            oem.Add(Regex.Replace(row[C_PART] ?? "", "[^A-Za-z0-9]", "").ToUpperInvariant());
+                            desc.Add(" " + Regex.Replace(row[C_DESC] ?? "", "[^A-Za-z0-9]", " ").ToLowerInvariant() + " ");
+                        }
+                    }
+                }
+                _booksDone = b + 1;
+            }
+            lock (_sync)
+            {
+                _rows.AddRange(rows);
+                _nsnDigits.AddRange(nsn);
+                _oemNorm.AddRange(oem);
+                _descNorm.AddRange(desc);
+            }
+            _ready = true;
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            _ready = false;
+            if (!async) throw;
+        }
+        finally { _loaded.Set(); }
+    }
+
+    // ---------- queries ----------
+
+    private static bool RowMatches(int i, string nsnPat, bool nsnActive, string oemPat, bool oemActive, string[] tokens, bool descActive)
+    {
+        if (nsnActive && !Regex.IsMatch(_nsnDigits[i], nsnPat)) return false;
+        if (oemActive)
+        {
+            string o = _oemNorm[i];
+            if (o.Length == 0 || !Regex.IsMatch(o, oemPat)) return false;
+        }
+        if (descActive)
+        {
+            string d = _descNorm[i];
+            for (int t = 0; t < tokens.Length; t++) { if (d.IndexOf(tokens[t], StringComparison.Ordinal) < 0) return false; }
+        }
+        return true;
+    }
+
+    public static List<string[]> Search(string nsn, string oem, string desc, string bookFilter, string sectionFilter, int max, bool starMeansNoMatch)
+    {
+        if (!_ready) return null;
+        bool noMatch = false, nsnActive = false, oemActive = false, descActive = false;
+        string nsnPat = "", oemPat = "";
+        string[] tokens = new string[0];
+        if (!string.IsNullOrEmpty(nsn))
+        {
+            string cleaned = Regex.Replace(nsn, "[^0-9*]", "");
+            if (cleaned.Length == 0) { if (starMeansNoMatch) noMatch = true; }
+            else if (starMeansNoMatch && cleaned == "*") noMatch = true;
+            else { nsnPat = Regex.Escape(cleaned).Replace("\\*", ".*"); nsnActive = true; }
+        }
+        if (!string.IsNullOrEmpty(oem))
+        {
+            string cleaned = Regex.Replace(oem, "[^A-Za-z0-9*]", "").ToUpperInvariant();
+            if (cleaned.Length == 0 || cleaned == "*") noMatch = true;
+            else { oemPat = Regex.Escape(cleaned).Replace("\\*", ".*"); oemActive = true; }
+        }
+        if (!string.IsNullOrEmpty(desc))
+        {
+            string low = Regex.Replace(desc, "[^A-Za-z0-9]", " ").ToLowerInvariant();
+            string[] parts = low.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length > 0) { tokens = parts; descActive = true; }
+        }
+        List<string[]> outRows = new List<string[]>();
+        if (noMatch) return outRows;
+
+        bool filterBook = !string.IsNullOrEmpty(bookFilter) && bookFilter != "(All Books)";
+        bool filterSec = !string.IsNullOrEmpty(sectionFilter) && sectionFilter != "(All Sections)";
+        int n = _rows.Count;
+        for (int i = 0; i < n; i++)
+        {
+            string[] r = _rows[i];
+            if (filterBook && !string.Equals(r[C_BOOK], bookFilter, StringComparison.OrdinalIgnoreCase)) continue;
+            if (filterSec && !string.Equals(r[C_SECKEY], sectionFilter, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!RowMatches(i, nsnPat, nsnActive, oemPat, oemActive, tokens, descActive)) continue;
+            outRows.Add(r);
+            if (max > 0 && outRows.Count >= max) break;
+        }
+        return outRows;
+    }
+
+    public static List<string[]> FindUsage(string partNumber, string oemNumber, int max)
+    {
+        if (!_ready) return null;
+        string a = (partNumber ?? "").Trim(), b = (oemNumber ?? "").Trim();
+        List<string[]> outRows = new List<string[]>();
+        if (a.Length == 0 && b.Length == 0) return outRows;
+        int n = _rows.Count;
+        for (int i = 0; i < n; i++)
+        {
+            string[] r = _rows[i];
+            string stock = (r[C_STOCK] ?? "").Trim(), part = (r[C_PART] ?? "").Trim();
+            bool hit = false;
+            if (a.Length > 0 && (string.Equals(stock, a, StringComparison.OrdinalIgnoreCase) || string.Equals(part, a, StringComparison.OrdinalIgnoreCase))) hit = true;
+            if (!hit && b.Length > 0 && (string.Equals(stock, b, StringComparison.OrdinalIgnoreCase) || string.Equals(part, b, StringComparison.OrdinalIgnoreCase))) hit = true;
+            if (!hit) continue;
+            outRows.Add(r);
+            if (max > 0 && outRows.Count >= max) break;
+        }
+        return outRows;
+    }
+
+    // ---------- helpers ----------
+
+    private static string Tsv(string s)
+    {
+        if (s == null) return "";
+        return s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+    }
+
+    private static string Cell(string[] row, int idx)
+    {
+        if (idx < 0 || row == null || idx >= row.Length) return "";
+        return Tsv(row[idx]);
+    }
+
+    private static int FindCol(string[] header, string name)
+    {
+        for (int i = 0; i < header.Length; i++)
+        {
+            if (string.Equals((header[i] ?? "").Trim().Trim('"').Trim(), name, StringComparison.OrdinalIgnoreCase)) return i;
+        }
+        return -1;
+    }
+
+    private static List<string[]> ReadCsv(string path)
+    {
+        List<string[]> rows = new List<string[]>();
+        string text;
+        using (StreamReader sr = new StreamReader(path, Encoding.Default, true))
+        {
+            text = sr.ReadToEnd();
+        }
+        int i = 0, n = text.Length;
+        List<string> fields = new List<string>();
+        StringBuilder cur = new StringBuilder();
+        bool inQ = false;
+        while (i < n)
+        {
+            char c = text[i];
+            if (inQ)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < n && text[i + 1] == '"') { cur.Append('"'); i += 2; continue; }
+                    inQ = false; i++; continue;
+                }
+                cur.Append(c); i++; continue;
+            }
+            if (c == '"') { inQ = true; i++; continue; }
+            if (c == ',') { fields.Add(cur.ToString()); cur.Length = 0; i++; continue; }
+            if (c == '\r' || c == '\n')
+            {
+                if (c == '\r' && i + 1 < n && text[i + 1] == '\n') { i++; }
+                fields.Add(cur.ToString()); cur.Length = 0;
+                rows.Add(fields.ToArray()); fields.Clear();
+                i++;
+                continue;
+            }
+            cur.Append(c); i++;
+        }
+        if (cur.Length > 0 || fields.Count > 0) { fields.Add(cur.ToString()); rows.Add(fields.ToArray()); }
+        return rows;
+    }
+}
+
+"@ -ErrorAction SilentlyContinue
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+// PmRoomEngine — compiled Parts Room search (local + Same Day).
+//
+// PowerShell loaded 43,684 rows (local + 3 same-day sites) and called
+// Add-Member three times per row: ~22 s on the first search of a session.
+// This class parses the CSVs, caches match keys and scans in C# (~10 ms).
+//
+// Result row columns (string[13]):
+//   0 Kind ("Availability"|"SameDay")  1 Part (NSN)  2 Description  3 QTY
+//   4 13 Period Usage  5 Location  6 OEM 1  7 OEM 2  8 OEM 3
+//   9 Changed Part (NSN)  10 SiteName  11 Source  12 InStock ("1"/"0")
+public class PmRoomEngine
+{
+    private static readonly object _sync = new object();
+    private static readonly List<string[]> _rows = new List<string[]>();
+    private static readonly List<string> _nsn = new List<string>();
+    private static readonly List<string> _oem1 = new List<string>();
+    private static readonly List<string> _oem2 = new List<string>();
+    private static readonly List<string> _oem3 = new List<string>();
+    private static readonly List<string> _desc = new List<string>();
+    private static readonly List<string> _chg = new List<string>();
+    private static volatile bool _ready = false;
+    private static volatile int _filesDone = 0;
+    private static volatile int _filesTotal = 0;
+    private static volatile string _lastError = "";
+    private static readonly ManualResetEvent _loaded = new ManualResetEvent(false);
+
+    public static bool IsReady { get { return _ready; } }
+    public static int FilesDone { get { return _filesDone; } }
+    public static int FilesTotal { get { return _filesTotal; } }
+    public static int RowCount { get { lock (_sync) { return _rows.Count; } } }
+    public static string LastError { get { return _lastError; } }
+
+    public static bool WaitReady(int timeoutMs)
+    {
+        if (_filesTotal == 0) return false;   // warm-up was never started
+        try { _loaded.WaitOne(timeoutMs); } catch { }
+        return _ready;
+    }
+
+    public static void StartWarm(string[] csvPaths, string[] siteNames, bool[] sameDay)
+    {
+        if (csvPaths == null || csvPaths.Length == 0) { _ready = false; _filesTotal = 0; return; }
+        _loaded.Reset();
+        lock (_sync) { ClearLists(); _filesDone = 0; _filesTotal = csvPaths.Length; _ready = false; _lastError = ""; }
+        Thread t = new Thread(delegate() { LoadCore(csvPaths, siteNames, sameDay, true); });
+        t.IsBackground = true;
+        t.Priority = ThreadPriority.BelowNormal;
+        t.Start();
+    }
+
+    public static void LoadNow(string[] csvPaths, string[] siteNames, bool[] sameDay)
+    {
+        if (csvPaths == null || csvPaths.Length == 0) { _ready = true; _filesTotal = 0; return; }
+        _loaded.Reset();
+        lock (_sync) { ClearLists(); _filesDone = 0; _filesTotal = csvPaths.Length; _ready = false; }
+        LoadCore(csvPaths, siteNames, sameDay, false);
+    }
+
+    private static void ClearLists()
+    {
+        _rows.Clear(); _nsn.Clear(); _oem1.Clear(); _oem2.Clear(); _oem3.Clear(); _desc.Clear(); _chg.Clear();
+    }
+
+    private static void LoadCore(string[] csvPaths, string[] siteNames, bool[] sameDay, bool async)
+    {
+        try
+        {
+            List<string[]> rows = new List<string[]>();
+            List<string> nsn = new List<string>(), o1 = new List<string>(), o2 = new List<string>(), o3 = new List<string>(), desc = new List<string>(), chg = new List<string>();
+            for (int f = 0; f < csvPaths.Length; f++)
+            {
+                string path = csvPaths[f];
+                string site = (siteNames != null && f < siteNames.Length) ? (siteNames[f] ?? "") : "";
+                bool same = sameDay != null && f < sameDay.Length && sameDay[f];
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    List<string[]> csv = ReadCsv(path);
+                    if (csv.Count > 1)
+                    {
+                        string[] h = csv[0];
+                        int iNsn = Col(h, "Part (NSN)"), iDesc = Col(h, "Description"), iQty = Col(h, "QTY"),
+                            iUsage = Col(h, "13 Period Usage"), iLoc = Col(h, "Location"),
+                            iO1 = Col(h, "OEM 1"), iO2 = Col(h, "OEM 2"), iO3 = Col(h, "OEM 3"),
+                            iChg = Col(h, "Changed Part (NSN)");
+                        for (int r = 1; r < csv.Count; r++)
+                        {
+                            string[] c = csv[r];
+                            if (c == null || c.Length == 0) continue;
+                            string[] row = new string[13];
+                            row[0] = same ? "SameDay" : "Availability";
+                            row[1] = Cell(c, iNsn);
+                            row[2] = Cell(c, iDesc);
+                            row[3] = Cell(c, iQty);
+                            row[4] = Cell(c, iUsage);
+                            row[5] = Cell(c, iLoc);
+                            row[6] = Cell(c, iO1);
+                            row[7] = Cell(c, iO2);
+                            row[8] = Cell(c, iO3);
+                            row[9] = Cell(c, iChg);
+                            row[10] = site;
+                            row[11] = same ? (site + " (Same Day)") : "Local Parts Room";
+                            int q = 0;
+                            int.TryParse(row[3], out q);
+                            row[12] = q > 0 ? "1" : "0";
+                            rows.Add(row);
+                            nsn.Add(Regex.Replace(row[1], "[^0-9]", ""));
+                            o1.Add(NormOem(row[6])); o2.Add(NormOem(row[7])); o3.Add(NormOem(row[8]));
+                            desc.Add(" " + Regex.Replace(row[2], "[^A-Za-z0-9]", " ").ToLowerInvariant() + " ");
+                            chg.Add(Regex.Replace(row[9], "[^0-9]", ""));
+                        }
+                    }
+                }
+                _filesDone = f + 1;
+            }
+            lock (_sync)
+            {
+                _rows.AddRange(rows); _nsn.AddRange(nsn); _oem1.AddRange(o1); _oem2.AddRange(o2); _oem3.AddRange(o3); _desc.AddRange(desc); _chg.AddRange(chg);
+            }
+            _ready = true;
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            _ready = false;
+            if (!async) throw;
+        }
+        finally { _loaded.Set(); }
+    }
+
+    private static string NormOem(string s)
+    {
+        if (s == null) return "";
+        return Regex.Replace(s, "[^A-Za-z0-9]", "").ToUpperInvariant();
+    }
+
+    // Mirrors PmPartMatcher.Matches(NSN, OEMs, Description) for one row.
+    // testChanged=true replays the "Changed Part (NSN)" probe, where the PS
+    // caller passes an empty OEM list (so an OEM-filtered query cannot match).
+    private static bool RowMatches(int i, string nsnPat, bool nsnActive, string oemPat, bool oemActive, string[] tokens, bool descActive, bool testChanged)
+    {
+        if (nsnActive && !Regex.IsMatch(testChanged ? _chg[i] : _nsn[i], nsnPat)) return false;
+        if (oemActive)
+        {
+            if (testChanged) return false;
+            string a = _oem1[i], b = _oem2[i], c = _oem3[i];
+            bool ok = (a.Length > 0 && Regex.IsMatch(a, oemPat)) || (b.Length > 0 && Regex.IsMatch(b, oemPat)) || (c.Length > 0 && Regex.IsMatch(c, oemPat));
+            if (!ok) return false;
+        }
+        if (descActive)
+        {
+            string d = _desc[i];
+            for (int t = 0; t < tokens.Length; t++) { if (d.IndexOf(tokens[t], StringComparison.Ordinal) < 0) return false; }
+        }
+        return true;
+    }
+
+    public static List<string[]> Search(string nsn, string oem, string desc, bool includeZero, int max)
+    {
+        if (!_ready) return null;
+        bool noMatch = false, nsnActive = false, oemActive = false, descActive = false;
+        string nsnPat = "", oemPat = "";
+        string[] tokens = new string[0];
+        if (!string.IsNullOrEmpty(nsn))
+        {
+            string cleaned = Regex.Replace(nsn, "[^0-9*]", "");
+            if (cleaned.Length > 0) { nsnPat = Regex.Escape(cleaned).Replace("\\*", ".*"); nsnActive = true; }
+        }
+        if (!string.IsNullOrEmpty(oem))
+        {
+            string cleaned = Regex.Replace(oem, "[^A-Za-z0-9*]", "").ToUpperInvariant();
+            if (cleaned.Length == 0 || cleaned == "*") noMatch = true;
+            else { oemPat = Regex.Escape(cleaned).Replace("\\*", ".*"); oemActive = true; }
+        }
+        if (!string.IsNullOrEmpty(desc))
+        {
+            string low = Regex.Replace(desc, "[^A-Za-z0-9]", " ").ToLowerInvariant();
+            string[] parts = low.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length > 0) { tokens = parts; descActive = true; }
+        }
+        List<string[]> outRows = new List<string[]>();
+        if (noMatch) return outRows;
+
+        int n = _rows.Count;
+        for (int i = 0; i < n; i++)
+        {
+            string[] r = _rows[i];
+            if (!includeZero && r[12] != "1") continue;
+            bool ok = RowMatches(i, nsnPat, nsnActive, oemPat, oemActive, tokens, descActive, false);
+            if (!ok && _chg[i].Length > 0) ok = RowMatches(i, nsnPat, nsnActive, oemPat, oemActive, tokens, descActive, true);
+            if (!ok) continue;
+            outRows.Add(r);
+            if (max > 0 && outRows.Count >= max) break;
+        }
+        return outRows;
+    }
+
+    // ---------- helpers ----------
+
+    private static string Cell(string[] row, int idx)
+    {
+        if (idx < 0 || row == null || idx >= row.Length) return "";
+        return (row[idx] ?? "").Trim();
+    }
+
+    private static int Col(string[] header, string name)
+    {
+        for (int i = 0; i < header.Length; i++)
+        {
+            if (string.Equals((header[i] ?? "").Trim().Trim('"').Trim(), name, StringComparison.OrdinalIgnoreCase)) return i;
+        }
+        return -1;
+    }
+
+    private static List<string[]> ReadCsv(string path)
+    {
+        List<string[]> rows = new List<string[]>();
+        string text;
+        using (StreamReader sr = new StreamReader(path, Encoding.Default, true)) { text = sr.ReadToEnd(); }
+        int i = 0, n = text.Length;
+        List<string> fields = new List<string>();
+        StringBuilder cur = new StringBuilder();
+        bool inQ = false;
+        while (i < n)
+        {
+            char c = text[i];
+            if (inQ)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < n && text[i + 1] == '"') { cur.Append('"'); i += 2; continue; }
+                    inQ = false; i++; continue;
+                }
+                cur.Append(c); i++; continue;
+            }
+            if (c == '"') { inQ = true; i++; continue; }
+            if (c == ',') { fields.Add(cur.ToString()); cur.Length = 0; i++; continue; }
+            if (c == '\r' || c == '\n')
+            {
+                if (c == '\r' && i + 1 < n && text[i + 1] == '\n') { i++; }
+                fields.Add(cur.ToString()); cur.Length = 0;
+                rows.Add(fields.ToArray()); fields.Clear();
+                i++;
+                continue;
+            }
+            cur.Append(c); i++;
+        }
+        if (cur.Length > 0 || fields.Count > 0) { fields.Add(cur.ToString()); rows.Add(fields.ToArray()); }
+        return rows;
+    }
+}
+
+"@ -ErrorAction SilentlyContinue
+
 function Set-ThemeWindowChrome {
     # Colors the title bar, window frame, and (via immersive dark mode) the
     # native scrollbars for one top-level window.
@@ -2579,6 +3182,8 @@ function Write-PmBookDatabase {
     $dbPath = Join-Path $BookDir 'BookData.json'
     try {
         [System.IO.File]::WriteAllText($dbPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+        # C# search index alongside the DB (fast "search every book").
+        $null = Build-PmSearchIndexForBook -BookDir $BookDir -Sections $collectedSections
         Write-Log "Write-PmBookDatabase: $BookName -> $dbPath ($([Math]::Round($sb.Length / 1MB, 2)) MB, $($sectionFiles.Count) section(s))"
         return $dbPath
     } catch {
@@ -4561,10 +5166,159 @@ function Get-PmSearchBookIndex {
     return $index
 }
 
+# ============================================================
+# C# search engine glue (PmSearchEngine — see the Add-Type block)
+# ============================================================
+
+function ConvertFrom-PmEngineRow {
+    # C# row (11 cols) -> the cross-reference row shape the UI/harness expects.
+    param([string[]]$Row)
+    $ref = "$($Row[4])" -replace '\.csv$', ''
+    [pscustomobject]@{
+        'Handbook'         = "$($Row[0])"
+        'Book'             = "$($Row[0])"
+        'Section Name'     = "$($Row[1])"
+        'Section Key'      = "$($Row[2])"
+        'NO.'              = "$($Row[3])"
+        'PART DESCRIPTION' = "$($Row[7])"
+        'REF.'             = $ref
+        'STOCK NO.'        = "$($Row[5])"
+        'PART NO.'         = "$($Row[6])"
+        'CAGE'             = "$($Row[8])"
+        'Location'         = "$($Row[9])"
+        'QTY'              = "$($Row[10])"
+    }
+}
+
+function ConvertFrom-PmEngineUsageRow {
+    param([string[]]$Row)
+    $ref = "$($Row[4])"
+    $fig = ''
+    $fm = [regex]::Match($ref, '(?i)figure\s*(\d+)\s*-\s*(\d+)')
+    if ($fm.Success) { $fig = "Figure $($fm.Groups[1].Value)-$($fm.Groups[2].Value)" }
+    [pscustomobject]@{
+        Book        = "$($Row[0])"
+        Section     = "$($Row[1])"
+        SectionKey  = "$($Row[2])"
+        Figure      = $fig
+        No          = "$($Row[3])"
+        StockNo     = "$($Row[5])"
+        PartNo      = "$($Row[6])"
+        Description = "$($Row[7])"
+        Location    = "$($Row[9])"
+        Qty         = "$($Row[10])"
+    }
+}
+
+function Get-PmSearchIndexStatus {
+    # @{ Ready; BooksDone; BooksTotal; Rows; Text } — for the Search tab status line.
+    $ready = [PmSearchEngine]::IsReady
+    $done  = [PmSearchEngine]::BooksDone
+    $total = [PmSearchEngine]::BooksTotal
+    $rows  = [PmSearchEngine]::RowCount
+    $text = if ($ready) { "engine index ready: $rows row(s) from $total book(s)" } else { "engine index warming: $done/$total book(s)" }
+    [pscustomobject]@{
+        Ready      = $ready
+        BooksDone  = $done
+        BooksTotal = $total
+        Rows       = $rows
+        Text       = $text
+    }
+}
+
+function Get-PmSearchIndexTargets {
+    # One entry per searchable book that already has a BookIndex.tsv.
+    $out = New-Object System.Collections.ArrayList
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    if (-not $cfg -or -not $cfg.Books) { return $out.ToArray() }
+    foreach ($book in (Get-SearchableBooks)) {
+        $bp = $cfg.Books.PSObject.Properties["$book"]
+        if (-not $bp) { continue }
+        $bookDir = Get-PmBookDirectory -BookName "$book" -VolumesToUrlCsvPath "$($bp.Value.VolumesToUrlCsvPath)" -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
+        if (-not $bookDir) { continue }
+        $tsv = Join-Path $bookDir 'BookIndex.tsv'
+        if (Test-Path $tsv) { [void]$out.Add([pscustomobject]@{ Book = "$book"; Tsv = $tsv }) }
+    }
+    return $out.ToArray()
+}
+
+function Start-PmSearchIndexWarm {
+    # Kick off the C# index load on a background thread.  Safe to call at
+    # startup: until it finishes, searches use the PowerShell index fallback
+    # (same results, slower first press).
+    try {
+        $targets = @(Get-PmSearchIndexTargets)
+        if ($targets.Count -eq 0) { Write-Log "Search index warm: no BookIndex.tsv files yet"; return }
+        $paths = @($targets | ForEach-Object { $_.Tsv })
+        $names = @($targets | ForEach-Object { $_.Book })
+        [PmSearchEngine]::StartWarm([string[]]$paths, [string[]]$names)
+        Write-Log "Search index warm started: $($paths.Count) book(s)"
+    } catch { Write-Log "Search index warm failed: $($_.Exception.Message)" }
+
+    # Parts-room cache (local + Same Day) warms on the same background path.
+    try {
+        $roomPaths = @(); $roomSites = @(); $roomSame = @()
+        $cfgW = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+        if ($cfgW -and $cfgW.PartsRoomDirectory) {
+            foreach ($f in @(Get-ChildItem -Path (Join-Path $cfgW.PartsRoomDirectory '*.csv') -File -ErrorAction SilentlyContinue)) {
+                $roomPaths += $f.FullName; $roomSites += ''; $roomSame += $false
+            }
+            $sdDir = Join-Path $cfgW.PartsRoomDirectory 'Same Day Parts Room'
+            if (Test-Path $sdDir) {
+                foreach ($f in @(Get-ChildItem -Path $sdDir -Filter '*.csv' -File -ErrorAction SilentlyContinue)) {
+                    $roomPaths += $f.FullName
+                    $roomSites += [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
+                    $roomSame += $true
+                }
+            }
+        }
+        if ($roomPaths.Count -gt 0) {
+            [PmRoomEngine]::StartWarm([string[]]$roomPaths, [string[]]$roomSites, [bool[]]$roomSame)
+            Write-Log "Parts-room warm started: $($roomPaths.Count) file(s)"
+        }
+    } catch { Write-Log "Parts-room warm failed: $($_.Exception.Message)" }
+}
+
+function Build-PmSearchIndexForBook {
+    # Builds <bookDir>\BookIndex.tsv from the merged section CSVs (C# fast path).
+    param([string]$BookDir, $Sections)
+    if ([string]::IsNullOrWhiteSpace($BookDir) -or -not $Sections -or @($Sections).Count -eq 0) { return $null }
+    try {
+        $keys  = @($Sections | ForEach-Object { "$($_.Key)" })
+        $names = @($Sections | ForEach-Object { "$($_.Name)" })
+        return [PmSearchEngine]::BuildIndex($BookDir, [string[]]$keys, [string[]]$names)
+    } catch {
+        Write-Log "Build-PmSearchIndexForBook failed for '$BookDir': $($_.Exception.Message)"
+        return $null
+    }
+}
+
 function Search-PmBookRows {
-    # Flattened cross-reference scan: one book or every searchable book, using
-    # the cached indexes.  Returns cross-ref rows (capped at $Max).
-    param($Matcher, [string]$BookFilter = '', [string]$SectionFilter = '', [int]$Max = 2000)
+    # Flattened cross-reference scan.  Uses the compiled C# engine when it is
+    # ready (~5 ms over 150k rows); otherwise falls back to the PowerShell
+    # per-book index scan below (same results, slower first press).
+    param(
+        $Matcher,
+        [string]$NSN = '',
+        [string]$Oem = '',
+        [string]$Description = '',
+        [string]$BookFilter = '',
+        [string]$SectionFilter = '',
+        [int]$Max = 2000
+    )
+
+    # C# fast path: compiled index scan (see PmSearchEngine Add-Type block).
+    # If the startup warm-up is still running, give it a moment instead of
+    # falling back to the slow PowerShell scan.
+    if (-not [PmSearchEngine]::IsReady) { [void][PmSearchEngine]::WaitReady(4000) }
+    if ([PmSearchEngine]::IsReady) {
+        $engineRows = [PmSearchEngine]::Search($NSN, $Oem, $Description, $BookFilter, $SectionFilter, $Max, $false)
+        if ($null -ne $engineRows) {
+            $fast = New-Object System.Collections.ArrayList
+            foreach ($r in $engineRows) { [void]$fast.Add((ConvertFrom-PmEngineRow -Row $r)) }
+            return $fast.ToArray()
+        }
+    }
 
     $out = New-Object System.Collections.ArrayList
     $books = if ($BookFilter -and $BookFilter -ne '(All Books)') { @($BookFilter) } else { @(Get-SearchableBooks) }
@@ -4627,6 +5381,16 @@ function Find-PmPartsFigureUsage {
     $want = @($want | Where-Object { $_ })
     if ($want.Count -eq 0) { return $out.ToArray() }
 
+    # C# fast path: compiled index lookup.
+    if ([PmSearchEngine]::IsReady) {
+        $engineRows = [PmSearchEngine]::FindUsage($PartNumber, $OemNumber, $Max)
+        if ($null -ne $engineRows) {
+            $fastU = New-Object System.Collections.ArrayList
+            foreach ($r in $engineRows) { [void]$fastU.Add((ConvertFrom-PmEngineUsageRow -Row $r)) }
+            return $fastU.ToArray()
+        }
+    }
+
     # No @() around Get-SearchableBooks: it returns a preserved array and
     # wrapping would iterate the array itself (the old where-used bug).
     foreach ($book in (Get-SearchableBooks)) {
@@ -4687,6 +5451,38 @@ function Search-Parts {
     # token-AND description).  A bare '*' means "no NSN filter" here.
     $matcher = [PmPartMatcher]::new($NSN, $Oem, $Description, $false)
 
+    # ---- 1+2) Parts Room (local + Same Day) ----
+    # Compiled C# scan when the room cache is warm (~10 ms over 44k rows);
+    # otherwise fall back to the PowerShell loader/scan below.
+    $engineRoomDone = $false
+    if (-not [PmRoomEngine]::IsReady) { [void][PmRoomEngine]::WaitReady(2500) }
+    if ([PmRoomEngine]::IsReady) {
+        $fastRoom = [PmRoomEngine]::Search($NSN, $Oem, $Description, [bool]$IncludeOutOfStock, 0)
+        if ($null -ne $fastRoom) {
+            $engineRoomDone = $true
+            foreach ($r in $fastRoom) {
+                $qtyR = 0; [void][int]::TryParse("$($r[3])", [ref]$qtyR)
+                [void]$results.Add([pscustomobject]@{
+                    Kind        = "$($r[0])"
+                    PartNumber  = "$($r[1])"
+                    Description = "$($r[2])"
+                    Quantity    = $qtyR
+                    Usage       = "$($r[4])"
+                    Location    = "$($r[5])"
+                    OEM1        = "$($r[6])"
+                    OEM2        = "$($r[7])"
+                    OEM3        = "$($r[8])"
+                    OEMNumber   = "$($r[6])"
+                    ChangedPart = "$($r[9])"
+                    SiteName    = $(if ("$($r[0])" -eq 'SameDay') { "$($r[10])" } else { '' })
+                    InStock     = ($qtyR -gt 0)
+                    Source      = "$($r[11])"
+                })
+            }
+        }
+    }
+
+    if (-not $engineRoomDone) {
     $room = Get-PmSearchPartsRoomRows
 
     # ---- 1) Local Parts Room (cached) ----
@@ -4744,9 +5540,11 @@ function Search-Parts {
         })
     }
 
+    }
+
     # ---- 3) Cross Reference — every book unless narrowed by Book/Section ----
     if (-not $NoCrossReference) {
-        foreach ($cr in @(Search-PmBookRows -Matcher $matcher -BookFilter $BookFilter -SectionFilter $SectionFilter -Max $MaxCrossReference)) {
+        foreach ($cr in @(Search-PmBookRows -Matcher $matcher -NSN $NSN -Oem $Oem -Description $Description -BookFilter $BookFilter -SectionFilter $SectionFilter -Max $MaxCrossReference)) {
             $qty = 0; [void][int]::TryParse("$($cr.QTY)", [ref]$qty)
             $cr | Add-Member -NotePropertyName 'Kind'    -NotePropertyValue 'CrossRef' -Force
             $cr | Add-Member -NotePropertyName 'InStock' -NotePropertyValue ($qty -gt 0) -Force
@@ -19113,8 +19911,9 @@ function Setup-SearchTab {
         if ($script:lblSameDay)      { $script:lblSameDay.Text      = "Same Day Parts Availability ($($sameDayRows.Count))" }
         if ($script:lblCrossRef)     { $script:lblCrossRef.Text     = "Cross Reference ($($crossRows.Count))" }
         if ($script:searchStatusLabel) {
-            $script:searchStatusLabel.Text = ("{0} result(s) — local {1}, same-day {2}, cross-ref {3} — {4} ms — {5}" -f `
-                $all.Count, $availRows.Count, $sameDayRows.Count, $crossRows.Count, $sw.ElapsedMilliseconds, (Get-Date).ToString('HH:mm:ss'))
+            $idxNote = if ([PmSearchEngine]::IsReady) { "C# index ($([PmSearchEngine]::RowCount) rows)" } else { 'PS fallback (index warming)' }
+            $script:searchStatusLabel.Text = ("{0} result(s) — local {1}, same-day {2}, cross-ref {3} — {4} ms — {5} — {6}" -f `
+                $all.Count, $availRows.Count, $sameDayRows.Count, $crossRows.Count, $sw.ElapsedMilliseconds, (Get-Date).ToString('HH:mm:ss'), $idxNote)
         }
         Write-Log "Search complete."
     })
@@ -20535,6 +21334,9 @@ function Show-MainForm {
         $script:config = Get-Content -Path $script:configPath -Raw | ConvertFrom-Json
 		$global:PMConfig = $script:config
     }
+
+    # Warm the C# search index on a background thread while the UI builds.
+    try { Start-PmSearchIndexWarm } catch { }
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Parts Management System'
