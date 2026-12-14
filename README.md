@@ -16,6 +16,161 @@ The application is driven by a single script, `UI-Script.ps1`, plus a small on-d
 
 ---
 
+> **You are reading the `feature/html-source-backend` branch.**
+> This is a **preview** of the next backend: the downloaded handbook HTML is the
+> single source of truth, per-figure CSV conversion is gone, and each book gets one
+> pre-cross-referenced `BookData.json`. The shipped product remains `main`
+> (see that branch's README). Everything below the *Branch internals* section is
+> the shared user guide and still applies.
+
+---
+
+## Branch internals — what `UI-v2.ps1` does differently on this branch
+
+Four changes, all behind the same single-script UI:
+
+1. **HTML is the source of truth.** The merge parses each figure page in memory
+   (`Get-PmFigureTableRows`) instead of reading a per-figure CSV. `Convert-HtmlFigureToCsv`
+   survives only as an optional export/debug helper.
+2. **No `SectionNames.txt`.** Section names live in `Config.json` → `Books.<name>.SectionMap`
+   (written at download time; the tree parser returns the map directly).
+3. **One pre-cross-referenced database per book: `BookData.json`.**
+   - `Sections[]` — key, display name, headers, rows (Location/QTY already joined with the parts room)
+   - `Figures[]` — figure number → title + section (so the viewer needs no `Volumes-to-URL.csv` lookup)
+   - Book view, figure titles and figure stock columns read this file (session-cached);
+     section CSVs remain as a fallback and as the Excel-export source.
+4. **Figure pages are processed once at download time.** Each downloaded page is
+   re-encoded to UTF-8 with BOM, the legacy `charset=iso-8859-1` meta tag is removed,
+   and the static view block (zoom bar, clickable drawing numbers, figure links,
+   stock-column helpers) is embedded once behind a version marker.
+
+### Pipeline on this branch
+
+```mermaid
+flowchart LR
+    A["MTSC figure page (HTML)<br/>downloaded once"] --> B["Optimize-PmFigureHtmlFile<br/>UTF-8 + BOM, legacy meta removed,<br/>static view block embedded (marker v4)"]
+    B --> C["HTML and CSV Files/Figure x-y.html<br/>(opens directly — no temp copy)"]
+    B --> D["Get-PmFigureTableRows<br/>(in-memory parts-table parse)"]
+    D --> M["Merge-PartsBookSections"]
+    R1["Parts Room/&lt;site&gt;.csv<br/>(+ Same Day CSVs)"] --> M
+    M --> S1["CombinedSections/Section N.csv<br/>(fallback + Excel export)"]
+    M --> S2["BookData.json<br/>(pre-cross-referenced: sections + figure index)"]
+    S2 --> V1["Book view · Search · figure titles · stock columns"]
+    S1 --> X1["Excel workbook (.xlsx mirror)"]
+```
+
+### `BookData.json` shape
+
+```mermaid
+flowchart TD
+    DB["&lt;BookDir&gt;\BookData.json"] --> META["Version · Book · GeneratedUtc"]
+    DB --> SEC["Sections []"]
+    DB --> FIG["Figures []"]
+    SEC --> S1["Key: 'Section 2'"]
+    SEC --> S2["Name: 'Section 2 - SYSTEM-LEVEL PARTS INFORMATION'"]
+    SEC --> S3["Headers: NO. · PART DESCRIPTION · REF. · STOCK NO.<br/>PART NO. · CAGE · Location · QTY"]
+    SEC --> S4["Rows: [ values... ] (already joined with stock)"]
+    FIG --> F1["No: '4-10'"]
+    FIG --> F2["Title: 'Waterfall Front Panel Assembly'"]
+    FIG --> F3["Section: 'Section 4'"]
+```
+
+### Opening a figure (no rebuild at click time)
+
+```mermaid
+flowchart TD
+    A["Book grid: click REF. cell"] --> B["Find-PmBookFigureHtml"]
+    B --> C{"Page processed?<br/>(marker v4)"}
+    C -- "yes" --> D["Load the original HTML directly"]
+    C -- "no (legacy page)" --> E["New-PmFigureViewHtml<br/>patched temp copy (fallback)"]
+    D --> F["AfterLoad: window.pmApply(items, stock)<br/>row highlight + LOCATION/QTY columns"]
+    E --> F
+    F --> G["WebBrowser: zoom, drag-to-pan,<br/>clickable numbers, figure-to-figure links"]
+```
+
+### Flattened Search tab (this branch)
+
+```mermaid
+flowchart TD
+    A["NSN · OEM · Description<br/>Book · Section (optional narrowing)"] --> B["Enter / Search"]
+    B --> C["Search-Parts"]
+    C --> D["Get-PmSearchPartsRoomRows<br/>(cached: local + Same Day)"]
+    C --> E["Search-PmBookRows<br/>(cached per-book indexes over BookData.json)"]
+    D --> F["Availability (with Show 0-qty parts)"]
+    D --> G["Same Day"]
+    E --> H["Cross Reference — all books by default"]
+    F --> I["Double-click: Where used -><br/>Find-PmPartsFigureUsage -> open figure"]
+    H --> J["Double-click: open that figure with NO. highlighted"]
+    G --> I
+```
+
+### Historian insight (this branch)
+
+```mermaid
+flowchart LR
+    A["Historian list: right-click<br/>'Open Related Figure(s)'"] --> B["Resolve-PmHistorianContext"]
+    B --> C["Part numbers from the event payload<br/>(payload.job.parts ...)"]
+    C --> D["Lookup across BookData.json indexes<br/>(book · section · figure · NO · location · qty)"]
+    D --> E["One hit: Open-PmBookFigure<br/>Several: picker"]
+```
+
+### Wizards and eMARS identity (offline-friendly)
+
+```mermaid
+flowchart TD
+    A["Settings → eMARS group"] --> B["'Paste my eMARS user & site…'"]
+    B --> C["User signs in to eMARS themselves,<br/>pastes the page URL or &lt;param&gt; block"]
+    C --> D["Get-PmEmarsIdentityFromText<br/>reads ONLY p_user and p_site"]
+    D --> E["Fills the eMARS User / Site boxes<br/>(nothing else is captured)"]
+    F["Sites / Parts-Volumes wizards"] --> G["Automatic fetch (intranet)"]
+    F --> H["Fallback: paste &lt;select&gt; HTML"]
+    H --> I["'Load from file…' imports a saved page"]
+    I --> J["New-SitesCsv / New-PartsVolumesCsv"]
+```
+
+### Differences from `main`
+
+| Area | `main` (shipped) | `feature/html-source-backend` (preview) |
+|---|---|---|
+| Figure data source | `Figure x-y.csv` per figure (converted at download) | the figure HTML, parsed in memory at merge time |
+| Section names | `SectionNames.txt` in each book folder | `Config.json` → `SectionMap` |
+| Book data for viewers | `CombinedSections/Section N.csv` | `BookData.json` (CSV kept as fallback / Excel source) |
+| Figure open path | always builds a patched temp copy | loads the processed page directly + `window.pmApply(...)` |
+| Figure page contents | original download | UTF-8+BOM, legacy meta removed, static view block embedded (v4) |
+| Search cross-reference | only when Book **and** Section are chosen | all books by default; Book/Section narrow it |
+| Out-of-stock rows | hidden (`QTY <= 0` skipped in `Search-Parts`) | shown and greyed, with a `Show 0-qty parts` toggle |
+| Historian | view details, copy, report | + `Open Related Figure(s)` (part → figure) |
+| Speed | re-imports CSVs on every search | session caches for parts room + per-book indexes (~1 s warm) |
+| Excel | required for building `.xlsx` | unchanged (still COM; the in-app views never need it) |
+
+### Migrating a `main` installation to this branch
+
+The migrations are additive; you can switch back to `main` at any time.
+
+1. Replace `UI-v2.ps1` with this branch's version.
+2. Reprocess figure pages (adds the current view block):
+   `Optimize-PmFigureFolder -BookDir <book folder>` for each book — or simply run
+   **Rebuild Book Data** in a book viewer, which does it for that book.
+3. Generate the databases: book creator/rebuild writes `BookData.json` per book;
+   to backfill every book at once, call `Write-PmBookDatabase -BookDir <book> -BookName <name>`
+   for each entry in `Config.json → Books`.
+4. Nothing else is required — with no `BookData.json` the app falls back to the
+   section CSVs, so a partially migrated install still works.
+
+**Rollback:** copy the `main` version of `UI-v2.ps1` back. The extra
+`BookData.json` files and the newer figure-page blocks are ignored by that build.
+
+### Known limitations on this branch
+
+- The **first** search of a session warms the per-book indexes (measured ~24 s on
+  an 18-book / 151k-row install, then ~0.97 s per search). A flat TSV index was
+  tried and rejected: PS 5.1 tab-splitting was slower than `ConvertFrom-Json`.
+- Parts Room / Same Day Parts Room are still CSV-backed; giving them the same
+  pre-cross-referenced JSON store is the next step on this branch.
+- Everything still runs on base Windows + Office + PowerShell 5.1 — no installs,
+  no services, file-based storage only.
+
+
 ## Requirements
 
 - **Windows** with PowerShell (Windows PowerShell 5.1 or PowerShell 7)
