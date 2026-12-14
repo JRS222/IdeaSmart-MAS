@@ -2835,6 +2835,180 @@ function Get-PmSitesCsv {
     return $out
 }
 
+# ---- Facility list for the parts-room pickers --------------------------------
+# The site list is served by the eMARS stockroom-criteria endpoint the app
+# already knows (Get-SitesCsvFromCriteriaPage).  It is fetched live for the
+# picker and cached to Dropdown CSVs\Sites.csv, so a parts room can be created
+# without first running "Regenerate Sites List" or seeding a CSV by hand.
+
+function Get-PmSiteChoices {
+    # Returns @{ Rows; SiteIdColumn; FullNameColumn; Path; Live }.
+    # Order: live endpoint (also refreshes the cache) -> cached Sites.csv -> empty.
+    param([switch]$CacheOnly)
+
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    $empty = @{ Rows = @(); SiteIdColumn = 'Site ID'; FullNameColumn = 'Full Name'; Path = ''; Live = $false }
+    if (-not $cfg) { return $empty }
+
+    $cached = Get-PmSitesCsv
+    if (-not $CacheOnly) {
+        try {
+            $target = if ($cached.Path) { $cached.Path } else { Join-Path $cfg.DropdownCsvsDirectory 'Sites.csv' }
+            $n = Get-SitesCsvFromCriteriaPage -TargetPath $target
+            if ($n -gt 0) {
+                $fresh = Get-PmSitesCsv
+                if (@($fresh.Rows).Count -gt 0) {
+                    Write-Log "Get-PmSiteChoices: live site list ($(@($fresh.Rows).Count) row(s))"
+                    return @{ Rows = @($fresh.Rows); SiteIdColumn = $fresh.SiteIdColumn; FullNameColumn = $fresh.FullNameColumn; Path = $fresh.Path; Live = $true }
+                }
+            }
+        } catch {
+            Write-Log "Get-PmSiteChoices: live site list failed — $($_.Exception.Message); using cached list"
+        }
+    }
+    if (@($cached.Rows).Count -gt 0) {
+        return @{ Rows = @($cached.Rows); SiteIdColumn = $cached.SiteIdColumn; FullNameColumn = $cached.FullNameColumn; Path = $cached.Path; Live = $false }
+    }
+    return $empty
+}
+
+function Show-PmSitePicker {
+    # One-dialog facility chooser.  The site ID is resolved from the same list,
+    # so callers get @{ Name; SiteID } straight back ($null on cancel).
+    param(
+        [Parameter(Mandatory)]$Sites,
+        [string]$PreselectName = '',
+        [string]$PreselectId = '',
+        [string]$Title = 'Select Your Facility'
+    )
+
+    $rows = @($Sites.Rows)
+    if ($rows.Count -eq 0) { return $null }
+    $idCol   = if ("$($Sites.SiteIdColumn)")   { "$($Sites.SiteIdColumn)" }   else { 'Site ID' }
+    $nameCol = if ("$($Sites.FullNameColumn)") { "$($Sites.FullNameColumn)" } else { 'Full Name' }
+
+    $idByName = @{}
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $rows) {
+        $n  = "$($r.$nameCol)".Trim()
+        $id = "$($r.$idCol)".Trim()
+        if (-not $n -or -not $id) { continue }
+        if ($idByName.ContainsKey($n)) { continue }
+        $idByName[$n] = $id
+        $names.Add($n)
+    }
+    if ($names.Count -eq 0) { return $null }
+    $sorted = @($names | Sort-Object)
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $Title
+    $form.Size = New-Object System.Drawing.Size(540, 262)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.Tag = $null
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Location = New-Object System.Drawing.Point(16, 14)
+    $lbl.Size = New-Object System.Drawing.Size(500, 44)
+    $lbl.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $lbl.Text = "Pick your facility. Its site ID is looked up in the same eMARS site list`r`nand used to download your stockroom data (type to search)."
+    $form.Controls.Add($lbl)
+
+    $lblPick = New-Object System.Windows.Forms.Label
+    $lblPick.Text = 'Facility:'
+    $lblPick.Location = New-Object System.Drawing.Point(16, 72)
+    $lblPick.Size = New-Object System.Drawing.Size(70, 22)
+    $lblPick.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+    $lblPick.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $form.Controls.Add($lblPick)
+
+    $cb = New-Object System.Windows.Forms.ComboBox
+    $cb.Location = New-Object System.Drawing.Point(92, 70)
+    $cb.Size = New-Object System.Drawing.Size(428, 26)
+    $cb.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
+    $cb.AutoCompleteMode = [System.Windows.Forms.AutoCompleteMode]::SuggestAppend
+    $cb.AutoCompleteSource = [System.Windows.Forms.AutoCompleteSource]::ListItems
+    $cb.Items.AddRange([object[]]$sorted)
+    $form.Controls.Add($cb)
+
+    $lblId = New-Object System.Windows.Forms.Label
+    $lblId.Location = New-Object System.Drawing.Point(92, 108)
+    $lblId.Size = New-Object System.Drawing.Size(428, 20)
+    $lblId.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
+    $lblId.Text = 'Site ID: -'
+    $form.Controls.Add($lblId)
+
+    $lblCount = New-Object System.Windows.Forms.Label
+    $lblCount.Location = New-Object System.Drawing.Point(16, 138)
+    $lblCount.Size = New-Object System.Drawing.Size(500, 18)
+    $lblCount.Font = New-Object System.Drawing.Font('Segoe UI', 8)
+    $lblCount.ForeColor = [System.Drawing.Color]::FromArgb(120,130,145)
+    $lblCount.Text = ("{0} facilities from the site list ({1})" -f $sorted.Count, $(if ($Sites.Live) { 'live' } else { 'cached' }))
+    $form.Controls.Add($lblCount)
+
+    $updateId = {
+        $sel = "$($cb.Text)".Trim()
+        if ($sel -and $idByName.ContainsKey($sel)) { $lblId.Text = "Site ID: $($idByName[$sel])" } else { $lblId.Text = 'Site ID: -' }
+    }.GetNewClosure()
+    $cb.Add_TextChanged($updateId)
+    $cb.Add_SelectedIndexChanged($updateId)
+
+    $okBtn = New-Object System.Windows.Forms.Button
+    $okBtn.Text = 'Use This Site'
+    $okBtn.Location = New-Object System.Drawing.Point(288, 174)
+    $okBtn.Size = New-Object System.Drawing.Size(118, 32)
+    $okBtn.FlatStyle = 'Flat'
+    $okBtn.FlatAppearance.BorderSize = 0
+    $okBtn.BackColor = [System.Drawing.Color]::FromArgb(39,174,96)
+    $okBtn.ForeColor = [System.Drawing.Color]::White
+    $okBtn.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+    $okBtn.Cursor = 'Hand'
+    $form.Controls.Add($okBtn)
+
+    $cancelBtn = New-Object System.Windows.Forms.Button
+    $cancelBtn.Text = 'Cancel'
+    $cancelBtn.Location = New-Object System.Drawing.Point(414, 174)
+    $cancelBtn.Size = New-Object System.Drawing.Size(106, 32)
+    $cancelBtn.FlatStyle = 'Flat'
+    $cancelBtn.FlatAppearance.BorderSize = 0
+    $cancelBtn.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $cancelBtn.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $cancelBtn.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+    $cancelBtn.Cursor = 'Hand'
+    $form.Controls.Add($cancelBtn)
+
+    $okBtn.Add_Click({
+        $sel = "$($cb.Text)".Trim()
+        if ($sel -and $idByName.ContainsKey($sel)) {
+            $form.Tag = [pscustomobject]@{ Name = $sel; SiteID = $idByName[$sel] }
+            $form.Close()
+        } else {
+            [System.Windows.Forms.MessageBox]::Show($form, "Pick a facility from the list (start typing to narrow it down).", "$Title", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        }
+    }.GetNewClosure())
+    $cancelBtn.Add_Click({ $form.Tag = $null; $form.Close() }.GetNewClosure())
+
+    $pre = ''
+    if ($PreselectName -and $idByName.ContainsKey($PreselectName)) { $pre = $PreselectName }
+    if (-not $pre -and $PreselectId) {
+        foreach ($k in $idByName.Keys) { if ("$($idByName[$k])" -eq "$PreselectId") { $pre = $k; break } }
+    }
+    if ($pre) { $cb.Text = $pre } elseif ($sorted.Count -gt 0) { $cb.SelectedIndex = 0 }
+    & $updateId
+
+    $form.AcceptButton = $okBtn
+    $form.CancelButton = $cancelBtn
+    if ($global:PM_HEADLESS) { return $form }
+    $form.ShowDialog() | Out-Null
+    $res = $form.Tag
+    $form.Dispose()
+    return $res
+}
+
 # ============================================================
 # Automatic retrieval helpers (Sites + Parts Volumes)
 # ============================================================
@@ -3080,6 +3254,8 @@ function New-DefaultConfigObject {
 
         Books                 = @{}
         SameDayPartsRooms     = @()
+        LocalPartsRoomSiteId   = ''
+        LocalPartsRoomSiteName = ''
 
         PrerequisiteFiles     = [ordered]@{
             Machines  = Join-Path $dd 'Machines.csv'
@@ -9296,7 +9472,7 @@ function Show-InstallationWizard {
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Installation Setup'
-    $form.Size = New-Object System.Drawing.Size(640, 480)
+    $form.Size = New-Object System.Drawing.Size(640, 540)
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedDialog'
     $form.MaximizeBox = $false
@@ -9313,7 +9489,7 @@ function Show-InstallationWizard {
     $form.Controls.Add($lblTitle)
 
     $lblIntro = New-Object System.Windows.Forms.Label
-    $lblIntro.Text = "This will create (or verify) the folder tree and seed the dropdown CSVs.`r`nExisting data is never overwritten."
+    $lblIntro.Text = "This will create (or verify) the folder tree and seed the dropdown CSVs.`r`nOptionally pick your facility to fetch the site list and build your parts room right now."
     $lblIntro.Location = New-Object System.Drawing.Point(20, 44)
     $lblIntro.Size = New-Object System.Drawing.Size(600, 40)
     $lblIntro.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
@@ -9395,10 +9571,35 @@ function Show-InstallationWizard {
     $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(140,150,165)
     $form.Controls.Add($lblHint)
 
+    # --- Optional facility picker (parts room creation) ---
+    $lblFacility = New-Object System.Windows.Forms.Label
+    $lblFacility.Text = "Facility (opt):"
+    $lblFacility.Location = New-Object System.Drawing.Point(20, 192)
+    $lblFacility.Size = New-Object System.Drawing.Size(80, 24)
+    $lblFacility.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $lblFacility.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $form.Controls.Add($lblFacility)
+
+    $cbFacility = New-Object System.Windows.Forms.ComboBox
+    $cbFacility.Location = New-Object System.Drawing.Point(108, 190)
+    $cbFacility.Size = New-Object System.Drawing.Size(400, 26)
+    $cbFacility.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
+    $cbFacility.AutoCompleteMode = [System.Windows.Forms.AutoCompleteMode]::SuggestAppend
+    $cbFacility.AutoCompleteSource = [System.Windows.Forms.AutoCompleteSource]::ListItems
+    $form.Controls.Add($cbFacility)
+
+    $lblFacilityHint = New-Object System.Windows.Forms.Label
+    $lblFacilityHint.Location = New-Object System.Drawing.Point(108, 220)
+    $lblFacilityHint.Size = New-Object System.Drawing.Size(500, 18)
+    $lblFacilityHint.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Italic)
+    $lblFacilityHint.ForeColor = [System.Drawing.Color]::FromArgb(140,150,165)
+    $lblFacilityHint.Text = "Loading the eMARS site list..."
+    $form.Controls.Add($lblFacilityHint)
+
     # --- Summary ---
     $lblSum = New-Object System.Windows.Forms.Label
-    $lblSum.Location = New-Object System.Drawing.Point(20, 200)
-    $lblSum.Size = New-Object System.Drawing.Size(600, 170)
+    $lblSum.Location = New-Object System.Drawing.Point(20, 246)
+    $lblSum.Size = New-Object System.Drawing.Size(600, 186)
     $lblSum.Font = New-Object System.Drawing.Font("Consolas", 9)
     $lblSum.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
     $lblSum.Text = ''
@@ -9432,6 +9633,35 @@ function Show-InstallationWizard {
     $txtRoot.Add_TextChanged($updateSummary)
     $txtSrc.Add_TextChanged($updateSummary)
     & $updateSummary
+
+    # Load the live eMARS site list for the facility picker (parts room).
+    $loadFacilityList = {
+        $script:pmWizardIdByName = @{}
+        try {
+            $tmpSites = Join-Path $env:TEMP ('pm_wizard_sites_' + [guid]::NewGuid().ToString('N').Substring(0,6) + '.csv')
+            $n = Get-SitesCsvFromCriteriaPage -TargetPath $tmpSites
+            if ($n -gt 0) {
+                $rows = @(Import-Csv -Path $tmpSites -ErrorAction SilentlyContinue)
+                $map = @{}
+                foreach ($r in $rows) {
+                    $nm = "$($r.'Full Name')".Trim(); $id = "$($r.'Site ID')".Trim()
+                    if ($nm -and $id -and -not $map.ContainsKey($nm)) { $map[$nm] = $id }
+                }
+                $script:pmWizardIdByName = $map
+                $names = @($map.Keys | Sort-Object)
+                $cbFacility.Items.Clear()
+                foreach ($nm in $names) { [void]$cbFacility.Items.Add($nm) }
+                $lblFacilityHint.Text = "Pick your facility to build your parts room now ($($names.Count) sites loaded). Leave blank to do it later."
+                Remove-Item $tmpSites -Force -ErrorAction SilentlyContinue
+            } else {
+                $lblFacilityHint.Text = "Site list was empty; you can create your parts room later from Actions."
+            }
+        } catch {
+            $lblFacilityHint.Text = "Site list unavailable (offline?). You can create your parts room later from Actions -> Update Parts Room."
+            Write-Log "Installation wizard: site list fetch failed — $($_.Exception.Message)"
+        }
+    }
+    $form.Add_Shown({ & $loadFacilityList })
 
     # --- Buttons ---
     $btnBar = New-Object System.Windows.Forms.Panel
@@ -9467,7 +9697,9 @@ function Show-InstallationWizard {
     $okBtn.Add_Click({
         $root = $txtRoot.Text.Trim()
         if ([string]::IsNullOrWhiteSpace($root)) {
-            [System.Windows.Forms.MessageBox]::Show("Pick a data root first.", "Installation Setup", "OK", "Warning")
+            if (-not $global:PM_HEADLESS) {
+                [System.Windows.Forms.MessageBox]::Show("Pick a data root first.", "Installation Setup", "OK", "Warning")
+            }
             return
         }
 
@@ -9475,6 +9707,57 @@ function Show-InstallationWizard {
             $dirsCreated = New-InstallationTree -Root $root
             $csvResult   = Copy-DropdownTemplates -Root $root -SourceDir $txtSrc.Text.Trim()
             $configPath  = Write-DefaultConfigFile -Root $root -ScriptsDir $PSScriptRoot
+
+            # Point the session at the freshly written config so post-install
+            # fetches (list caches, parts room) work against the chosen root.
+            $script:configPath = $configPath
+            $postLines = @()
+            $facilityName = "$($cbFacility.Text)".Trim()
+            $facilityId = ''
+            if ($facilityName -and $script:pmWizardIdByName) {
+                if ($script:pmWizardIdByName.ContainsKey($facilityName)) {
+                    $facilityId = "$($script:pmWizardIdByName[$facilityName])"
+                } else {
+                    $hits = @($script:pmWizardIdByName.Keys | Where-Object { $_ -like "$facilityName*" })
+                    if ($hits.Count -eq 1) { $facilityName = "$($hits[0])"; $facilityId = "$($script:pmWizardIdByName[$facilityName])" }
+                }
+            }
+
+            if ($facilityId) {
+                try {
+                    $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+                    $form.Refresh()
+                    # 1) cache the site list in the new root
+                    try { $null = Get-SitesCsvFromCriteriaPage -TargetPath (Join-Path $root 'Dropdown CSVs\Sites.csv') } catch { $postLines += "Site list cache:  failed ($($_.Exception.Message))" }
+                    # 2) act on the new config
+                    $newCfg = Get-Content -Path $configPath -Raw | ConvertFrom-Json
+                    $script:config = $newCfg; $global:PMConfig = $newCfg; $config = $newCfg
+                    $newCfg | Add-Member -NotePropertyName 'LocalPartsRoomSiteId' -NotePropertyValue $facilityId -Force
+                    $newCfg | Add-Member -NotePropertyName 'LocalPartsRoomSiteName' -NotePropertyValue $facilityName -Force
+                    Save-PmConfig
+                    # 3) build the parts room from the stockroom endpoint
+                    $prCsv = Join-Path $newCfg.PartsRoomDirectory "$facilityName.csv"
+                    $prRes = Update-SinglePartsRoomFromUrl -SiteID $facilityId -SiteName $facilityName -TargetCsvPath $prCsv
+                    $cnt = @(Import-Csv -Path $prCsv -ErrorAction SilentlyContinue).Count
+                    if ($null -eq $prRes -or $cnt -eq 0) {
+                        $postLines += "Parts room:      FAILED for $facilityName (site $facilityId) - see UI.log"
+                    } else {
+                        $postLines += "Parts room:      $cnt row(s) for $facilityName (site $facilityId)"
+                    }
+                    # 4) book/volume catalog for the Parts Book Creator
+                    try {
+                        $pvN = Get-PartsVolumesCsvFromWeb -TargetPath (Join-Path $newCfg.DropdownCsvsDirectory 'Parsed-Parts-Volumes.csv')
+                        $postLines += "Book catalog:    $pvN book/volume row(s)"
+                    } catch { $postLines += "Book catalog:    fetch failed ($($_.Exception.Message))" }
+                } catch {
+                    $postLines += "Parts room:      FAILED ($($_.Exception.Message))"
+                    Write-Log "Installation wizard: parts room creation failed — $($_.Exception.Message)"
+                } finally {
+                    try { $form.Cursor = [System.Windows.Forms.Cursors]::Default } catch { }
+                }
+            } elseif ($facilityName) {
+                $postLines += "Facility:        '$facilityName' not in the site list; parts room not created."
+            }
 
             $msg = @()
             $msg += "Installation ready."
@@ -9484,8 +9767,11 @@ function Show-InstallationWizard {
             $msg += "CSVs copied:     $($csvResult.Copied)"
             $msg += "CSVs seeded:     $($csvResult.Seeded)"
             $msg += "Config written:  $configPath"
+            foreach ($pl in @($postLines)) { $msg += $pl }
 
-            [System.Windows.Forms.MessageBox]::Show(($msg -join "`r`n"), "Installation Setup", "OK", "Information")
+            if (-not $global:PM_HEADLESS) {
+                [System.Windows.Forms.MessageBox]::Show(($msg -join "`r`n"), "Installation Setup", "OK", "Information")
+            }
 
             Write-Log "Installation wizard: root=$root, dirs=$dirsCreated, csvCopied=$($csvResult.Copied), csvSeeded=$($csvResult.Seeded)"
 
@@ -9493,13 +9779,22 @@ function Show-InstallationWizard {
             $form.Close()
         } catch {
             Write-Log "Installation wizard error: $($_.Exception.Message)"
-            [System.Windows.Forms.MessageBox]::Show("Setup failed:`r`n$($_.Exception.Message)", "Installation Setup", "OK", "Error")
+            if (-not $global:PM_HEADLESS) {
+                [System.Windows.Forms.MessageBox]::Show("Setup failed:`r`n$($_.Exception.Message)", "Installation Setup", "OK", "Error")
+            }
         }
     })
     $btnBar.Controls.Add($okBtn)
 
     $form.AcceptButton = $okBtn
     $form.CancelButton = $cancelBtn
+    if ($global:PM_HEADLESS) {
+        & $loadFacilityList
+        # Test hook: runs while this function's scope (and so the button
+        # handlers' variables) is alive, then returns the built form.
+        if ($global:pmWizardTestHook) { & $global:pmWizardTestHook $form }
+        return $form
+    }
     $form.ShowDialog() | Out-Null
     return [bool]$form.Tag
 }
@@ -21145,110 +21440,52 @@ function Update-PartsRoom {
         return
     }
     
-    # Check if a previously selected site exists in the config
-    $selectedSiteName = $null
-    $selectedSiteID = $null
-    
-    # Check parts room directory for existing CSV files
-    $existingCsvFile = Get-ChildItem -Path $config.PartsRoomDirectory -Filter "*.csv" | Select-Object -First 1
+    # Find the current parts-room site (if any) to preselect in the picker.
+    $existingSiteName = ''
+    $existingCsvFile = Get-ChildItem -Path $config.PartsRoomDirectory -Filter "*.csv" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($existingCsvFile) {
-        $selectedSiteName = [System.IO.Path]::GetFileNameWithoutExtension($existingCsvFile.Name)
-        Write-Log "Found existing Parts Room data for site: $selectedSiteName"
-        
-        # Get the site ID from Sites.csv
-        $sitesInfo = Get-PmSitesCsv
-        if ($sitesInfo.Rows.Count -gt 0) {
-            $matchingSite = @($sitesInfo.Rows | Where-Object { $_.($sitesInfo.FullNameColumn) -eq $selectedSiteName } | Select-Object -First 1)
-            if ($matchingSite.Count -gt 0) {
-                $selectedSiteID = $matchingSite[0].($sitesInfo.SiteIdColumn)
-                Write-Log "Found Site ID for ${selectedSiteName}: ${selectedSiteID}"
-            }
-        }
+        $existingSiteName = [System.IO.Path]::GetFileNameWithoutExtension($existingCsvFile.Name)
+        Write-Log "Found existing Parts Room data for site: $existingSiteName"
     }
-    
-    # Ask user if they want to update the existing site or select a new one
-    $dialogResult = [System.Windows.Forms.DialogResult]::Yes
-    if ($selectedSiteName) {
-        $dialogResult = [System.Windows.Forms.MessageBox]::Show(
-            "Do you want to update the existing Parts Room data for $selectedSiteName?`n`nClick 'Yes' to update the existing site.`nClick 'No' to select a different site.",
-            "Update Parts Room",
-            [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
-            [System.Windows.Forms.MessageBoxIcon]::Question)
+
+    # Site list: live from the eMARS stockroom-criteria endpoint (cached to
+    # Dropdown CSVs\Sites.csv), falling back to the cache when offline.  No
+    # "Regenerate Sites List" step or seeded CSV is required first.
+    $sitesInfo = Get-PmSiteChoices
+    if (@($sitesInfo.Rows).Count -eq 0) {
+        Write-Log "Error: could not load the site list (endpoint unreachable and no cached Sites.csv)"
+        [System.Windows.Forms.MessageBox]::Show(
+            "Could not load the facility list.`r`n`r`nThe site list endpoint is unreachable and no cached list exists yet.`r`nCheck connectivity and try again.",
+            "Update Parts Room", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
     }
-    
-    if ($dialogResult -eq [System.Windows.Forms.DialogResult]::Cancel) {
+
+    # Preselect: current parts-room site, else last site used, else the eMARS
+    # site setting, else the first entry.
+    $preselectName = $existingSiteName
+    if (-not $preselectName) { $preselectName = "$($config.LocalPartsRoomSiteName)" }
+    $preselectId = ''
+    if (-not $preselectName) { $preselectId = "$($config.LocalPartsRoomSiteId)" }
+    if (-not $preselectName -and -not $preselectId) { $preselectId = "$($config.WorkTracking.EmarsSite)" }
+
+    $picked = Show-PmSitePicker -Sites $sitesInfo -PreselectName $preselectName -PreselectId $preselectId -Title 'Update Parts Room'
+    if ($null -eq $picked) {
         Write-Log "Parts Room update cancelled by user"
         return
     }
-    
-    # If user wants to select a new site, or no existing site was found
-    if ($dialogResult -eq [System.Windows.Forms.DialogResult]::No -or -not $selectedSiteName) {
-        # Load the sites from the CSV
-        Write-Log "Loading Sites from CSV..."
-        
-        if ($sitesInfo.Rows.Count -eq 0) {
-            Write-Log "Error: Sites.csv not found or empty at $($sitesInfo.Path)"
-            [System.Windows.Forms.MessageBox]::Show("Sites CSV file not found. Cannot update Parts Room.", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-            return
-        }
-        
-        $sites = $sitesInfo.Rows
-        $SiteIDColumn = $sitesInfo.SiteIdColumn
-        $fullNameColumn = $sitesInfo.FullNameColumn
-        Write-Log "Site ID Column: $SiteIDColumn, Full Name Column: $fullNameColumn"
-        
-        # Create the form for site selection
-        Write-Log "Creating form for site selection..."
-        $form = New-Object System.Windows.Forms.Form
-        $form.Text = "Select Facility"
-        $form.Size = New-Object System.Drawing.Size(400, 200)
-        $form.StartPosition = "CenterScreen"
-        
-        # Create the dropdown menu
-        $dropdown = New-Object System.Windows.Forms.ComboBox
-        $dropdown.Location = New-Object System.Drawing.Point(10, 20)
-        $dropdown.Size = New-Object System.Drawing.Size(360, 20)
-        $dropdown.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-        
-        # Populate the dropdown with the full names
-        foreach ($site in $sites) {
-            $fullName = $site.$fullNameColumn
-            if (![string]::IsNullOrWhiteSpace($fullName)) {
-                $dropdown.Items.Add($fullName)
-            }
-        }
-        
-        Write-Log "Dropdown populated with site names."
-        $form.Controls.Add($dropdown)
-        
-        # Create the "Select" button
-        $button = New-Object System.Windows.Forms.Button
-        $button.Location = New-Object System.Drawing.Point(150, 60)
-        $button.Size = New-Object System.Drawing.Size(75, 23)
-        $button.Text = "Select"
-        $button.Add_Click({
-            $form.Tag = $dropdown.SelectedItem
-            $form.Close()
-        })
-        $form.Controls.Add($button)
-        
-        # Show the form and get the selected site
-        Write-Log "Showing form for site selection..."
-        $form.ShowDialog()
-        $selectedSiteName = $form.Tag
-        
-        if (-not $selectedSiteName) {
-            Write-Log "No site selected, cancelling operation."
-            return
-        }
-        
-        Write-Log "Selected Site: $selectedSiteName"
-        $selectedRow = $sites | Where-Object { $_.$fullNameColumn -eq $selectedSiteName }
-        $selectedSiteID = $selectedRow.$SiteIDColumn
-    }
-    
+    $selectedSiteName = "$($picked.Name)"
+    $selectedSiteID   = "$($picked.SiteID)"
+    Write-Log "Selected Site: $selectedSiteName (Site ID $selectedSiteID)"
+
+    # Remember the chosen site so the picker opens on it next time (one OK).
+    try {
+        if ($config.PSObject.Properties['LocalPartsRoomSiteId']) { $config.LocalPartsRoomSiteId = $selectedSiteID } else { $config | Add-Member -NotePropertyName 'LocalPartsRoomSiteId' -NotePropertyValue $selectedSiteID -Force }
+        if ($config.PSObject.Properties['LocalPartsRoomSiteName']) { $config.LocalPartsRoomSiteName = $selectedSiteName } else { $config | Add-Member -NotePropertyName 'LocalPartsRoomSiteName' -NotePropertyValue $selectedSiteName -Force }
+        Save-PmConfig
+    } catch { Write-Log "Update-PartsRoom: could not save selected site — $($_.Exception.Message)" }
+
     # Now we have a site name and ID, proceed with downloading and processing the data
-    if (-not $selectedSiteID) {
+    if ([string]::IsNullOrWhiteSpace($selectedSiteID)) {
         Write-Log "Error: Cannot determine site ID for $selectedSiteName"
         [System.Windows.Forms.MessageBox]::Show("Cannot determine site ID for $selectedSiteName. Update cancelled.", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         return
@@ -21755,26 +21992,28 @@ function Add-SameDayPartsRoom {
     $addButton.Text = 'Add Selected'
     $form.Controls.Add($addButton)
 
-    # Load sites from CSV
-    $sitesPath = Join-Path -Path $config.DropdownCsvsDirectory -ChildPath "Sites.csv"
-    if (Test-Path $sitesPath) {
-        $sites = Import-Csv -Path $sitesPath
-
-        # Exclude sites already in SameDayPartsRooms
-		if (-not $config.SameDayPartsRooms) {
-			$config | Add-Member -NotePropertyName SameDayPartsRooms -NotePropertyValue @() -Force
-		}
-        $existingSites = $config.SameDayPartsRooms | ForEach-Object { $_.SiteID }
-        $sitesToAdd = $sites | Where-Object { $existingSites -notcontains $_.'Site ID' }
-
-        foreach ($site in $sitesToAdd) {
-            $item = New-Object System.Windows.Forms.ListViewItem($site.'Site ID')
-            $item.SubItems.Add($site.'Full Name')
-            $listView.Items.Add($item)
-        }
-    } else {
-        [System.Windows.Forms.MessageBox]::Show("Sites.csv file not found at $sitesPath", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    # Site list: live from the eMARS stockroom-criteria endpoint (cached to
+    # Dropdown CSVs\Sites.csv), falling back to the cache when offline.
+    $sitesInfo = Get-PmSiteChoices
+    $sites = @($sitesInfo.Rows)
+    if ($sites.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("Could not load the facility list (site list endpoint unreachable and no cached Sites.csv).", "Add Same Day Parts Room", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
         return
+    }
+    $siteIdCol = if ("$($sitesInfo.SiteIdColumn)") { "$($sitesInfo.SiteIdColumn)" } else { 'Site ID' }
+    $siteNameCol = if ("$($sitesInfo.FullNameColumn)") { "$($sitesInfo.FullNameColumn)" } else { 'Full Name' }
+
+    if (-not $config.SameDayPartsRooms) {
+        $config | Add-Member -NotePropertyName SameDayPartsRooms -NotePropertyValue @() -Force
+    }
+    $existingSites = @($config.SameDayPartsRooms | ForEach-Object { "$($_.SiteID)" })
+    $localCsv = Get-ChildItem -Path $config.PartsRoomDirectory -Filter '*.csv' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $localSiteName = if ($localCsv) { [System.IO.Path]::GetFileNameWithoutExtension($localCsv.Name) } else { '' }
+    $sitesToAdd = @($sites | Where-Object { $existingSites -notcontains "$($_.$siteIdCol)" -and "$($_.$siteNameCol)" -ne $localSiteName })
+    foreach ($site in $sitesToAdd) {
+        $item = New-Object System.Windows.Forms.ListViewItem("$($site.$siteIdCol)")
+        $item.SubItems.Add("$($site.$siteNameCol)") | Out-Null
+        $listView.Items.Add($item) | Out-Null
     }
 
     $addButton.Add_Click({
