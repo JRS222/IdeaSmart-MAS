@@ -1263,6 +1263,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
+
+
 // PmSearchEngine — compiled hot path for the flattened search.
 //
 // PowerShell spent ~25 s per session building the per-book search indexes and
@@ -1307,6 +1309,39 @@ public class PmSearchEngine
     // S<TAB><section key><TAB><section display name>
     // R<TAB><key><TAB><NO.><TAB><REF.><TAB><STOCK NO.><TAB><PART NO.><TAB><desc><TAB><Location><TAB><QTY><TAB><CAGE>
 
+    // Atomic UTF-8 text write (temp + replace) — keeps BookIndex.tsv from ever
+    // being seen half-written by the warmer / search engine.
+    private static void WriteTextAtomic(string path, string text, bool bom)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(text ?? "");
+        byte[] pre = new byte[] { 0xEF, 0xBB, 0xBF };
+        byte[] all = body;
+        if (bom)
+        {
+            all = new byte[pre.Length + body.Length];
+            Buffer.BlockCopy(pre, 0, all, 0, pre.Length);
+            Buffer.BlockCopy(body, 0, all, pre.Length, body.Length);
+        }
+        string full = Path.GetFullPath(path);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            string tmp = full + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                File.WriteAllBytes(tmp, all);
+                if (File.Exists(full)) File.Replace(tmp, full, null, true);
+                else File.Move(tmp, full);
+                return;
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                System.Threading.Thread.Sleep(60);
+            }
+        }
+        File.WriteAllBytes(full, all);
+    }
+
     public static string BuildIndex(string bookDir, string[] sectionKeys, string[] sectionNames)
     {
         if (string.IsNullOrEmpty(bookDir)) return null;
@@ -1347,7 +1382,7 @@ public class PmSearchEngine
                     }
                 }
             }
-            File.WriteAllText(tsv, sb.ToString(), new UTF8Encoding(true));
+            WriteTextAtomic(tsv, sb.ToString(), true);
             return tsv;
         }
         catch (Exception ex)
@@ -2370,7 +2405,7 @@ public static class PmBookMerger
             StringBuilder sb = new StringBuilder();
             sb.Append(PmCsvFast.CsvLine(outHeaders.ToArray())).Append("\r\n");
             foreach (string[] r in outRows) sb.Append(PmCsvFast.CsvLine(r)).Append("\r\n");
-            File.WriteAllText(sectionFile, sb.ToString(), new UTF8Encoding(false));
+            PmAtomic.WriteAllText(sectionFile, sb.ToString(), false);
             totalRows += outRows.Count;
             result.Sections++;
             secIdx++;
@@ -2382,7 +2417,7 @@ public static class PmBookMerger
             StringBuilder sb = new StringBuilder();
             sb.Append(PmCsvFast.CsvLine(siteHeaders.ToArray())).Append("\r\n");
             foreach (string[] r in site) sb.Append(PmCsvFast.CsvLine(r)).Append("\r\n");
-            File.WriteAllText(siteCsvPath, sb.ToString(), new UTF8Encoding(false));
+            PmAtomic.WriteAllText(siteCsvPath, sb.ToString(), false);
         }
 
         result.Rows = totalRows;
@@ -2422,6 +2457,424 @@ public static class PmBookMerger
         if (cut >= 0) t = t.Substring(0, cut);
         t = Regex.Replace(t, "\\s+", " ");
         return t.Trim();
+    }
+}
+
+
+// ============================================================================
+// PmAtomic — atomic text writes (temp file in the target folder + replace/move)
+// so a crash or a locked reader never leaves a half-written Config.json, CSV
+// or index behind.  Same bytes/encoding as the writers it replaces.
+// Defined before PmSearchEngine because BuildIndex writes BookIndex.tsv.
+// ============================================================================
+public static class PmAtomic
+{
+    public static void WriteAllText(string path, string text)
+    {
+        WriteAllText(path, text, false);
+    }
+
+    public static void WriteAllText(string path, string text, bool bom)
+    {
+        if (string.IsNullOrEmpty(path)) throw new ArgumentException("path");
+        byte[] body = Encoding.UTF8.GetBytes(text ?? "");
+        if (!bom) { WriteAllBytes(path, body); return; }
+        byte[] pre = new byte[] { 0xEF, 0xBB, 0xBF };
+        byte[] all = new byte[pre.Length + body.Length];
+        Buffer.BlockCopy(pre, 0, all, 0, pre.Length);
+        Buffer.BlockCopy(body, 0, all, pre.Length, body.Length);
+        WriteAllBytes(path, all);
+    }
+
+    public static void WriteAllBytes(string path, byte[] bytes)
+    {
+        if (string.IsNullOrEmpty(path)) throw new ArgumentException("path");
+        string full = Path.GetFullPath(path);
+        string dir = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+        Exception last = null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            string tmp = full + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                File.WriteAllBytes(tmp, bytes ?? new byte[0]);
+                if (File.Exists(full)) File.Replace(tmp, full, null, true);
+                else File.Move(tmp, full);
+                return;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                System.Threading.Thread.Sleep(60);
+            }
+        }
+        throw (last ?? new IOException("atomic write failed: " + path));
+    }
+}
+
+
+// ============================================================================
+// PmHttp — fast byte/string download.  PowerShell 5.1's Invoke-WebRequest costs
+// ~0.5-1 s per call, which dominated book installs (one call per figure page);
+// HttpWebRequest does the same GET in a few ms.
+// ============================================================================
+public static class PmHttp
+{
+    public static byte[] GetBytes(string url, int timeoutMs)
+    {
+        if (string.IsNullOrEmpty(url)) throw new ArgumentException("url");
+        System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+        req.Timeout = timeoutMs > 0 ? timeoutMs : 30000;
+        req.ReadWriteTimeout = req.Timeout;
+        req.UserAgent = "Mozilla/5.0 (PartsMgmt)";
+        using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+        using (Stream s = resp.GetResponseStream())
+        using (MemoryStream ms = new MemoryStream())
+        {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = s.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+            return ms.ToArray();
+        }
+    }
+
+    public static string GetString(string url, int timeoutMs)
+    {
+        byte[] bytes = GetBytes(url, timeoutMs);
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        try { return new UTF8Encoding(false, true).GetString(bytes); }
+        catch { return Encoding.GetEncoding(1252).GetString(bytes); }
+    }
+}
+
+// ============================================================================
+// PmStockroom — the eMARS stockroom HTML parse + CSV merge in C#.  Same rules
+// as Parse-HTMLToCSV (row split on <TR CLASS="MAIN", cell cleanup via
+// Format-PmCellText, integer QTY / 13 Period Usage, OEM 1..3 extraction) and
+// the same merge as Update-SinglePartsRoomFromUrl (existing rows updated in
+// place, new rows appended, rows missing from the feed marked 0 / "Not in
+// current inventory", extra book-reference columns preserved).
+// ============================================================================
+public class PmStockroomBox
+{
+    public string[][] Rows;
+    public int RowCount;
+    public int InsufficientCells;
+    public int SkippedRows;
+    public List<string> Errors;
+}
+
+public class PmStockroomMergeResult
+{
+    public string SiteName;
+    public int TotalParsed;
+    public int Updated;
+    public int New;
+    public int Removed;
+    public int Rows;
+}
+
+public static class PmStockroom
+{
+    public static readonly string[] Headers = new string[] {
+        "Part (NSN)", "Description", "QTY", "13 Period Usage", "Location", "OEM 1", "OEM 2", "OEM 3"
+    };
+
+    public static PmStockroomBox ParseFile(string htmlPath)
+    {
+        string html;
+        using (StreamReader sr = new StreamReader(htmlPath, Encoding.UTF8, true)) { html = sr.ReadToEnd(); }
+        return Parse(html);
+    }
+
+    public static PmStockroomBox Parse(string html)
+    {
+        PmStockroomBox box = new PmStockroomBox();
+        box.Rows = new string[0][];
+        box.Errors = new List<string>();
+        if (string.IsNullOrEmpty(html)) return box;
+        string[] chunks = Regex.Split(html, "(?i)<TR CLASS=\"MAIN\"");
+        if (chunks.Length <= 1) return box;
+        List<string[]> list = new List<string[]>(chunks.Length - 1);
+        for (int i = 1; i < chunks.Length; i++)
+        {
+            string row = chunks[i];
+            if (row == null) continue;
+            string[] cells = Regex.Split(row, "(?i)<TD");
+            if (cells.Length < 7) { box.InsufficientCells++; continue; }
+            try
+            {
+                string part = CleanFirst(cells[1], ">|</TD>");
+                string desc = CleanFirst(cells[2], ">|</TD>");
+                string qty = CleanFirst(cells[3], ">|</TD>|style=\"text-align:right;\"");
+                string usage = CleanFirst(cells[4], ">|</TD>|style=\"text-align:right;\"");
+                string location = CleanFirst(cells[6], ">|</TD>|</TR>");
+
+                string oemData = Regex.Replace(cells[5] ?? "", "<DIV>|</DIV>|<SPAN.*?>|</SPAN>", "", RegexOptions.IgnoreCase);
+                string[] oems = Regex.Split(oemData, "(?i)OEM:");
+                string[] oemVals = new string[] { "", "", "" };
+                for (int k = 1; k <= 3; k++)
+                {
+                    if (k >= oems.Length || string.IsNullOrEmpty(oems[k])) continue;
+                    int sp = oems[k].IndexOf(' ');
+                    if (sp < 0) throw new FormatException("OEM value has no space: [" + oems[k] + "]");
+                    string v = oems[k].Substring(sp + 1).Trim();
+                    v = Regex.Replace(v, "</TD>", "", RegexOptions.IgnoreCase);
+                    oemVals[k - 1] = FormatPmCell(v);
+                }
+
+                part = FormatPmCell(part);
+                desc = FormatPmCell(desc);
+                location = FormatPmCell(location);
+                qty = FormatPmCell(qty);
+                usage = FormatPmCell(usage);
+
+                int qtyInt, usageInt;
+                if (!int.TryParse(Regex.Replace(qty, "[^\\d]", ""), out qtyInt)) throw new FormatException("QTY is not numeric: [" + qty + "]");
+                if (!int.TryParse(Regex.Replace(usage, "[^\\d]", ""), out usageInt)) throw new FormatException("13 Period Usage is not numeric: [" + usage + "]");
+
+                list.Add(new string[] { part, desc, qtyInt.ToString(), usageInt.ToString(), location, oemVals[0], oemVals[1], oemVals[2] });
+            }
+            catch (Exception ex)
+            {
+                box.SkippedRows++;
+                if (box.Errors.Count < 10) box.Errors.Add("row " + i + ": " + ex.Message);
+            }
+        }
+        box.Rows = list.ToArray();
+        box.RowCount = box.Rows.Length;
+        return box;
+    }
+
+    // Cleans one raw HTML cell the same way the PowerShell parser did:
+    // strip the given tokens, trim, then Format-PmCellText.
+    private static string CleanFirst(string cell, string stripPattern)
+    {
+        string t = Regex.Replace(cell ?? "", stripPattern, "", RegexOptions.IgnoreCase);
+        return t.Trim();
+    }
+
+    private static string FormatPmCell(string t)
+    {
+        if (t == null) return "";
+        t = Regex.Replace(t, "<[^>]*>", " ", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        int cut = t.IndexOf('<');
+        if (cut >= 0) t = t.Substring(0, cut);
+        t = Regex.Replace(t, "\\s+", " ");
+        return t.Trim();
+    }
+
+    // Merges parsed stockroom rows into csvPath (creating it when absent) and
+    // writes it atomically.  markAllRemoved=false = Update-SinglePartsRoomFromUrl
+    // rule; markAllRemoved=true = legacy Update-PartsRoom rule (every row absent
+    // from the feed is marked, even ones whose QTY is already 0).
+    public static PmStockroomMergeResult MergeAndWrite(string csvPath, PmStockroomBox incoming, string siteName, bool markAllRemoved)
+    {
+        if (incoming == null) incoming = new PmStockroomBox();
+        if (incoming.Rows == null) incoming = new PmStockroomBox();
+        PmStockroomMergeResult result = new PmStockroomMergeResult();
+        result.SiteName = siteName ?? "";
+        result.TotalParsed = incoming.Rows.Length;
+
+        // No existing CSV: the PS path exports the parsed rows verbatim (so
+        // duplicate part numbers in the feed are preserved).  Do the same.
+        if (!File.Exists(csvPath))
+        {
+            StringBuilder nb = new StringBuilder(1 << 20);
+            nb.Append(PmCsvFast.CsvLine(Headers)).Append("\r\n");
+            for (int r = 0; r < incoming.Rows.Length; r++)
+            {
+                string[] row = incoming.Rows[r];
+                nb.Append(PmCsvFast.CsvLine(new string[] { row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7] })).Append("\r\n");
+            }
+            PmAtomic.WriteAllText(csvPath, nb.ToString(), false);
+            result.New = incoming.Rows.Length;
+            result.Rows = incoming.Rows.Length;
+            return result;
+        }
+
+        string[][] raw = PmCsvFast.ParseFile(csvPath);
+        List<string> headers = new List<string>();
+        List<string[]> existing = new List<string[]>();
+        if (raw.Length > 0)
+        {
+            headers.AddRange(raw[0]);
+            for (int r = 1; r < raw.Length; r++) existing.Add(raw[r]);
+        }
+        else
+        {
+            headers.AddRange(Headers);
+        }
+        // make sure all base columns exist in the header (append any missing)
+        for (int b = 0; b < Headers.Length; b++)
+        {
+            if (!HasHeader(headers, Headers[b])) headers.Add(Headers[b]);
+        }
+        int nCols = headers.Count;
+        int iNsn = FindCol(headers, "Part (NSN)");
+        int iQty = FindCol(headers, "QTY");
+        int iUsage = FindCol(headers, "13 Period Usage");
+        int iLoc = FindCol(headers, "Location");
+        int iO1 = FindCol(headers, "OEM 1");
+        int iO2 = FindCol(headers, "OEM 2");
+        int iO3 = FindCol(headers, "OEM 3");
+        int iDesc = FindCol(headers, "Description");
+
+        // existing rows -> arrays aligned to the header
+        for (int r = 0; r < existing.Count; r++)
+        {
+            string[] src = existing[r] ?? new string[0];
+            string[] dst = new string[nCols];
+            for (int c = 0; c < nCols; c++) dst[c] = c < src.Length ? (src[c] ?? "") : "";
+            existing[r] = dst;
+        }
+
+        Dictionary<string, string[]> byNsn = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        for (int r = 0; r < existing.Count; r++)
+        {
+            string nsn = existing[r][iNsn] ?? "";
+            if (nsn.Length > 0) byNsn[nsn] = existing[r];   // last duplicate wins (matches PS hashtable)
+        }
+        HashSet<string> incomingNsns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int r = 0; r < incoming.Rows.Length; r++)
+        {
+            string n = incoming.Rows[r][0] ?? "";
+            if (n.Length > 0) incomingNsns.Add(n);
+        }
+
+        for (int r = 0; r < incoming.Rows.Length; r++)
+        {
+            string[] row = incoming.Rows[r];
+            string nsn = row[0] ?? "";
+            if (nsn.Length == 0) continue;
+            if (byNsn.ContainsKey(nsn))
+            {
+                string[] ex = byNsn[nsn];
+                bool changed = false;
+                if ((ex[iQty] ?? "") != (row[2] ?? "")) { ex[iQty] = row[2] ?? ""; changed = true; }
+                if ((ex[iLoc] ?? "") != (row[4] ?? "")) { ex[iLoc] = row[4] ?? ""; changed = true; }
+                ex[iUsage] = row[3] ?? "";
+                if (changed) result.Updated++;
+                if ((ex[iO1] ?? "").Length == 0 && (row[5] ?? "").Length > 0) ex[iO1] = row[5];
+                if ((ex[iO2] ?? "").Length == 0 && (row[6] ?? "").Length > 0) ex[iO2] = row[6];
+                if ((ex[iO3] ?? "").Length == 0 && (row[7] ?? "").Length > 0) ex[iO3] = row[7];
+            }
+            else
+            {
+                string[] dst = new string[nCols];
+                for (int c = 0; c < nCols; c++) dst[c] = "";
+                dst[iNsn] = row[0] ?? "";
+                dst[iDesc] = row[1] ?? "";
+                dst[iQty] = row[2] ?? "";
+                dst[iUsage] = row[3] ?? "";
+                dst[iLoc] = row[4] ?? "";
+                dst[iO1] = row[5] ?? "";
+                dst[iO2] = row[6] ?? "";
+                dst[iO3] = row[7] ?? "";
+                existing.Add(dst);
+                byNsn[nsn] = dst;
+                result.New++;
+            }
+        }
+
+        for (int r = 0; r < existing.Count; r++)
+        {
+            string nsn = existing[r][iNsn] ?? "";
+            if (nsn.Length == 0) continue;
+            if (incomingNsns.Contains(nsn)) continue;
+            if (markAllRemoved || (existing[r][iQty] ?? "") != "0")
+            {
+                existing[r][iQty] = "0";
+                existing[r][iLoc] = "Not in current inventory";
+                result.Removed++;
+            }
+        }
+
+        StringBuilder sb = new StringBuilder(1 << 20);
+        sb.Append(PmCsvFast.CsvLine(headers.ToArray())).Append("\r\n");
+        for (int r = 0; r < existing.Count; r++) sb.Append(PmCsvFast.CsvLine(existing[r])).Append("\r\n");
+        PmAtomic.WriteAllText(csvPath, sb.ToString(), false);
+        result.Rows = existing.Count;
+        return result;
+    }
+
+    private static bool HasHeader(List<string> headers, string name)
+    {
+        return FindCol(headers, name) >= 0;
+    }
+
+    private static int FindCol(List<string> headers, string name)
+    {
+        for (int i = 0; i < headers.Count; i++)
+        {
+            if (string.Equals((headers[i] ?? "").Trim().Trim('"').Trim(), name, StringComparison.OrdinalIgnoreCase)) return i;
+        }
+        return -1;
+    }
+}
+
+// ============================================================================
+// PmFigureHtml — build-time figure-page processing in C# (the same steps as
+// Optimize-PmFigureHtmlFile: charset meta strip, single static view block,
+// UTF-8 BOM output, atomic write).  Saves the per-page PowerShell regex cost
+// across a whole book download.
+// ============================================================================
+public static class PmFigureHtml
+{
+    public static bool IsProcessed(string path)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            FileInfo fi = new FileInfo(path);
+            if (fi.Length <= 0) return false;
+            int tailLen = (int)Math.Min(4096, fi.Length);
+            byte[] buf = new byte[tailLen];
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                fs.Seek(-tailLen, SeekOrigin.End);
+                int read = 0;
+                while (read < tailLen) { int n = fs.Read(buf, read, tailLen - read); if (n <= 0) break; read += n; }
+            }
+            string tail = Encoding.UTF8.GetString(buf);
+            return tail.IndexOf("<!-- pm-figure-view:", StringComparison.Ordinal) >= 0;
+        }
+        catch { return false; }
+    }
+
+    // block = New-PmFigureHighlightHtml -RawHtml '' (the static view block).
+    public static string Process(string path, string block, bool force)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return "missing";
+        if (!force && IsProcessed(path)) return "skipped";
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            if (bytes.Length == 0) return "empty";
+            string text;
+            bool hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+            if (hasBom) text = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+            else
+            {
+                try { text = new UTF8Encoding(false, true).GetString(bytes); }
+                catch { text = Encoding.GetEncoding(1252).GetString(bytes); }
+            }
+            text = Regex.Replace(text, "(?is)<meta\\s+[^>]*charset\\s*=\\s*\"?\\s*(?:iso-8859-1|latin-?1|windows-1252)\\s*\"?[^>]*>", "");
+            text = Regex.Replace(text, "(?is)<style>\\s*tr\\.pm-highlight-row.*?<!--\\s*pm-figure-view:\\d+\\s*-->", "");
+            string suffix = (block ?? "") + "\r\n<!-- pm-figure-view:4 -->\r\n";
+            int idx = text.IndexOf("</body>", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0) text = text.Substring(0, idx) + suffix + "</body>" + text.Substring(idx + 7);
+            else text = text + "\r\n" + (block ?? "") + "\r\n<!-- pm-figure-view:4 -->";
+            PmAtomic.WriteAllText(path, text, true);
+            return "processed";
+        }
+        catch
+        {
+            return "failed";
+        }
     }
 }
 
@@ -2685,12 +3138,49 @@ function Write-Log {
 
 # Writes the config object (or $script:config by default) back to Config.json.
 # Replaces the ~10 identical ConvertTo-Json | Set-Content blocks.
+# ---- atomic file writes -----------------------------------------------------
+# Writes go to a temp file in the target folder and are swapped in
+# (File.Replace / move), so a crash or a concurrent reader never sees a
+# half-written Config.json, CSV, or HTML page.  Encodings match the writers
+# they replace (PS 5.1 Set-Content -Encoding UTF8 wrote UTF-8 WITH BOM).
+function Write-PmTextAtomic {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyString()][string]$Content = '',
+        [switch]$Bom
+    )
+    $useBom = [bool]$Bom
+    $t = 'PmAtomic' -as [type]
+    if ($t) { [PmAtomic]::WriteAllText($Path, $Content, $useBom); return }
+    $dir = Split-Path -Path $Path -Parent
+    if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $tmp = "$full.tmp-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    try {
+        $enc = New-Object System.Text.UTF8Encoding($useBom)
+        [System.IO.File]::WriteAllText($tmp, $Content, $enc)
+        if (Test-Path -LiteralPath $full) { [System.IO.File]::Replace($tmp, $full, $null, $true) }
+        else { [System.IO.File]::Move($tmp, $full) }
+    } catch {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
+function Write-PmCsvAtomic {
+    # Export-Csv-equivalent atomic write: every field quoted, CRLF rows,
+    # UTF-8 without BOM (identical bytes to Export-Csv for ASCII data).
+    param([Parameter(Mandatory)][string]$Path, $Rows)
+    $csvLines = @($Rows | ConvertTo-Csv -NoTypeInformation)
+    Write-PmTextAtomic -Path $Path -Content (($csvLines -join "`r`n") + "`r`n")
+}
+
 function Save-PmConfig {
     param($Cfg = $null, [int]$Depth = 12)
     if ($null -eq $Cfg) { $Cfg = $script:config }
     if ($null -eq $Cfg) { throw "Save-PmConfig: no config object to save." }
     $json = $Cfg | ConvertTo-Json -Depth $Depth
-    $json | Set-Content -Path $script:configPath -Encoding UTF8
+    Write-PmTextAtomic -Path $script:configPath -Content $json -Bom
     Write-Log "Save-PmConfig: wrote $($json.Length) chars to $script:configPath"
 }
 
@@ -3872,6 +4362,20 @@ function Optimize-PmFigureHtmlFile {
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return 'missing' }
     if (-not $Force -and (Test-PmFigureHtmlProcessed -Path $Path)) { return 'skipped' }
 
+    # C# fast path (PmFigureHtml): same encoding handling + block injection,
+    # ~2x faster and with an atomic write.  Falls back to the PS body below.
+    $figType = 'PmFigureHtml' -as [type]
+    if ($figType) {
+        try {
+            $block = New-PmFigureHighlightHtml -RawHtml '' -Items @() -Stock @()
+            $state = [PmFigureHtml]::Process($Path, $block, [bool]$Force)
+            if ($state -eq 'failed') { Write-Log "Optimize-PmFigureHtmlFile: failed for '$Path'" }
+            return $state
+        } catch {
+            Write-Log "Optimize-PmFigureHtmlFile: C# path failed — $($_.Exception.Message); falling back to PowerShell"
+        }
+    }
+
     try {
         $bytes = [System.IO.File]::ReadAllBytes($Path)
         if ($bytes.Length -eq 0) { return 'empty' }
@@ -3934,123 +4438,142 @@ function ConvertTo-PmJsonString {
     return '"' + $v + '"'
 }
 
-function Write-PmBookDatabase {
-    # Builds <BookDir>\BookData.json — ONE pre-cross-referenced file per book:
-    #   Sections -> headers + rows (already joined with the Parts Room
-    #               Location/QTY), with the display name from Config.SectionMap
-    #   Figures  -> figure number -> title + section (from Volumes-to-URL.csv)
-    # Rendering therefore reads a single structured source instead of joining
-    # section CSVs, SectionNames, Volumes-to-URL and the parts-room data.
-    # JSON is written by hand: PS 5.1's ConvertTo-Json is far too slow for
-    # 50k+ row arrays.
+function Update-PmBookSearchIndex {
+    # Refreshes the derived search index (BookIndex.tsv) for ONE book from its
+    # merged section CSVs + section display names.  BookData.json is no longer
+    # written: CombinedSections\*.csv are the single source of truth, and
+    # Get-PmBookDatabase derives the sections + figure index in memory.
     param([string]$BookDir, [string]$BookName = '')
 
     if ([string]::IsNullOrWhiteSpace($BookDir) -or -not (Test-Path $BookDir)) { return $null }
     $combDir = Join-Path $BookDir 'CombinedSections'
     if (-not (Test-Path $combDir)) { return $null }
 
-    $names = Get-PmBookSectionNames -BookName $BookName -BookDir $BookDir
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('{"Version":2,"Book":').Append((ConvertTo-PmJsonString $BookName))
-    [void]$sb.Append(',"GeneratedUtc":').Append((ConvertTo-PmJsonString ((Get-Date).ToUniversalTime().ToString('o'))))
-
-    # ---- sections ----
-    [void]$sb.Append(',"Sections":[')
-    $collectedSections = @()
-    $sectionFiles = @(Get-ChildItem -Path $combDir -Filter 'Section *.csv' -File -ErrorAction SilentlyContinue |
+    $files = @(Get-ChildItem -Path $combDir -Filter 'Section *.csv' -File -ErrorAction SilentlyContinue |
         Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
-    $first = $true
-    foreach ($file in $sectionFiles) {
-        $rows = @()
-        try { $rows = @(Import-Csv -Path $file.FullName) } catch { Write-Log "Write-PmBookDatabase: read failed '$($file.Name)' — $($_.Exception.Message)"; continue }
-        $headers = @()
-        if ($rows.Count -gt 0) { $headers = @($rows[0].PSObject.Properties.Name) }
-        $key = $file.BaseName
-        $display = $key
-        if ($names.ContainsKey($key) -and $names[$key]) { $display = "$key - $($names[$key])" }
-        if (-not $first) { [void]$sb.Append(',') }
-        $first = $false
-        [void]$sb.Append('{"Key":').Append((ConvertTo-PmJsonString $key))
-        [void]$sb.Append(',"Name":').Append((ConvertTo-PmJsonString $display))
-        $collectedSections += [pscustomobject]@{ Key = $key; Name = $display; Headers = $headers; Rows = $rows }
-        [void]$sb.Append(',"Headers":[').Append((($headers | ForEach-Object { ConvertTo-PmJsonString $_ }) -join ',')).Append(']')
-        [void]$sb.Append(',"Rows":[')
-        $firstRow = $true
-        foreach ($r in $rows) {
-            if (-not $firstRow) { [void]$sb.Append(',') }
-            $firstRow = $false
-            [void]$sb.Append('[')
-            for ($c = 0; $c -lt $headers.Count; $c++) {
-                if ($c -gt 0) { [void]$sb.Append(',') }
-                [void]$sb.Append((ConvertTo-PmJsonString "$($r.($headers[$c]))"))
-            }
-            [void]$sb.Append(']')
-        }
-        [void]$sb.Append(']}')
-    }
-    [void]$sb.Append(']')
+    $names = Get-PmBookSectionNames -BookName $BookName -BookDir $BookDir
+    $sections = @($files | ForEach-Object {
+        $k = $_.BaseName
+        $disp = if ($names.ContainsKey($k) -and $names[$k]) { "$k - $($names[$k])" } else { $k }
+        [pscustomobject]@{ Key = $k; Name = $disp }
+    })
+    $idx = $null
+    if ($sections.Count -gt 0) { $idx = Build-PmSearchIndexForBook -BookDir $BookDir -Sections $sections }
 
-    # ---- figure index (number -> title + section) ----
-    [void]$sb.Append(',"Figures":[')
+    # Legacy derived file: no longer produced; clean it up whenever the book is
+    # re-indexed (old installs keep working either way — the file is not read).
+    $legacy = Join-Path $BookDir 'BookData.json'
+    if (Test-Path -LiteralPath $legacy) {
+        try { Remove-Item -LiteralPath $legacy -Force -ErrorAction Stop; Write-Log "Update-PmBookSearchIndex: removed legacy BookData.json from '$BookDir'" } catch { }
+    }
+    Write-Log "Update-PmBookSearchIndex: $BookName -> $idx ($($sections.Count) section(s))"
+    return $idx
+}
+
+function Get-PmBookDatabase {
+    # Derived view of one book's pre-cross-referenced database (session-cached):
+    #   Sections <- CombinedSections\Section N.csv  (headers + rows; the
+    #               Location/QTY columns are already joined by the merge; the
+    #               display name comes from Config SectionMap)
+    #   Figures  <- Volumes-to-URL.csv  (figure number -> title + section)
+    # The merged CSVs are the single source of truth — no BookData.json is
+    # stored any more (legacy files are ignored and cleaned up on re-index).
+    # Returns $null when the book has no merged sections yet.
+    param([string]$BookDir)
+
+    if ([string]::IsNullOrWhiteSpace($BookDir)) { return $null }
+    $combDir = Join-Path $BookDir 'CombinedSections'
+    if (-not (Test-Path $combDir)) { return $null }
+
+    $files = @(Get-ChildItem -Path $combDir -Filter 'Section *.csv' -File -ErrorAction SilentlyContinue |
+        Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
+    if ($files.Count -eq 0) { return $null }
+
+    $stampParts = @()
+    foreach ($f in $files) { try { $stampParts += "$($f.Length)/$($f.LastWriteTimeUtc.Ticks)" } catch { } }
     $volPath = Join-Path $BookDir 'Volumes-to-URL.csv'
-    $firstFig = $true
-    if (Test-Path $volPath) {
+    $volStamp = '0'
+    if (Test-Path -LiteralPath $volPath) { try { $volStamp = "$((Get-Item -LiteralPath $volPath).LastWriteTimeUtc.Ticks)" } catch { } }
+    $cacheKey = "$BookDir|$volStamp|" + ($stampParts -join ',')
+    if (-not $script:pmBookDbCache) { $script:pmBookDbCache = @{} }
+    if ($script:pmBookDbCache.ContainsKey($cacheKey)) { return $script:pmBookDbCache[$cacheKey] }
+
+    # Book name (for SectionMap display names) from config, else folder name.
+    $bookName = ''
+    $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    if ($cfg -and $cfg.Books) {
+        foreach ($bp in $cfg.Books.PSObject.Properties) {
+            $v = "$($bp.Value.VolumesToUrlCsvPath)"
+            if ($v -and ((Split-Path -Path $v -Parent) -eq $BookDir)) { $bookName = "$($bp.Name)"; break }
+        }
+    }
+    if (-not $bookName) { $bookName = Split-Path -Path $BookDir -Leaf }
+    $names = Get-PmBookSectionNames -BookName $bookName -BookDir $BookDir
+
+    $sections = New-Object System.Collections.ArrayList
+    $builder = 'PmSheetBuilder' -as [type]
+    if ($builder) {
+        $paths = [string[]]@($files | ForEach-Object { $_.FullName })
+        $displays = [string[]]@($files | ForEach-Object {
+            $k = $_.BaseName
+            if ($names.ContainsKey($k) -and $names[$k]) { "$k - $($names[$k])" } else { $k }
+        })
+        $boxes = @([PmSheetBuilder]::ReadCsvFiles($paths, $displays))
+        for ($i = 0; $i -lt $files.Count; $i++) {
+            $b = if ($i -lt $boxes.Count) { $boxes[$i] } else { $null }
+            if ($null -eq $b) { continue }
+            [void]$sections.Add([pscustomobject]@{
+                Key     = "$($files[$i].BaseName)"
+                Name    = "$($b.Name)"
+                Headers = [string[]]@($b.Headers)
+                Rows    = $b.Rows
+            })
+        }
+    } else {
+        foreach ($file in $files) {
+            $rows = @()
+            try { $rows = @(Import-Csv -Path $file.FullName) } catch { Write-Log "Get-PmBookDatabase: read failed '$($file.Name)' — $($_.Exception.Message)"; continue }
+            $headers = @()
+            if ($rows.Count -gt 0) { $headers = @($rows[0].PSObject.Properties.Name) }
+            $key = $file.BaseName
+            $display = if ($names.ContainsKey($key) -and $names[$key]) { "$key - $($names[$key])" } else { $key }
+            $arr = New-Object System.Collections.ArrayList
+            foreach ($r in $rows) {
+                $rv = New-Object object[] $headers.Count
+                for ($c = 0; $c -lt $headers.Count; $c++) { $rv[$c] = "$($r.($headers[$c]))" }
+                [void]$arr.Add($rv)
+            }
+            [void]$sections.Add([pscustomobject]@{ Key = $key; Name = $display; Headers = $headers; Rows = $arr.ToArray() })
+        }
+    }
+
+    # Figure index (number -> title + section) from Volumes-to-URL.csv
+    $figures = New-Object System.Collections.ArrayList
+    if (Test-Path -LiteralPath $volPath) {
         try {
             foreach ($row in @(Import-Csv -Path $volPath)) {
                 $figNo = "$($row.'Figure No.')".Trim()
                 if (-not $figNo) { continue }
-                if (-not $firstFig) { [void]$sb.Append(',') }
-                $firstFig = $false
                 $secNo = "$($row.'Section No.')".Trim()
-                [void]$sb.Append('{"No":').Append((ConvertTo-PmJsonString $figNo))
-                [void]$sb.Append(',"Title":').Append((ConvertTo-PmJsonString "$($row.Name)".Trim()))
-                [void]$sb.Append(',"Section":').Append((ConvertTo-PmJsonString $(if ($secNo) { "Section $secNo" } else { '' })))
-                [void]$sb.Append('}')
+                [void]$figures.Add([pscustomobject]@{
+                    No      = $figNo
+                    Title   = "$($row.Name)".Trim()
+                    Section = $(if ($secNo) { "Section $secNo" } else { '' })
+                })
             }
-        } catch { Write-Log "Write-PmBookDatabase: volumes index read failed — $($_.Exception.Message)" }
+        } catch { Write-Log "Get-PmBookDatabase: volumes index read failed — $($_.Exception.Message)" }
     }
-    [void]$sb.Append(']}')
 
-    # Flat search index alongside the DB (fast "search every book").
-
-    $dbPath = Join-Path $BookDir 'BookData.json'
-    try {
-        [System.IO.File]::WriteAllText($dbPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
-        # C# search index alongside the DB (fast "search every book").
-        $null = Build-PmSearchIndexForBook -BookDir $BookDir -Sections $collectedSections
-        Write-Log "Write-PmBookDatabase: $BookName -> $dbPath ($([Math]::Round($sb.Length / 1MB, 2)) MB, $($sectionFiles.Count) section(s))"
-        return $dbPath
-    } catch {
-        Write-Log "Write-PmBookDatabase: write failed for '$BookName' — $($_.Exception.Message)"
-        return $null
+    $db = [pscustomobject]@{
+        Version      = 3
+        Book         = $bookName
+        GeneratedUtc = (Get-Date).ToUniversalTime().ToString('o')
+        Sections     = $sections.ToArray()
+        Figures      = $figures.ToArray()
     }
-}
-
-function Get-PmBookDatabase {
-    # Reads (and session-caches) a book's pre-cross-referenced BookData.json.
-    # Returns $null when the book has no database yet (callers fall back to the
-    # section CSVs / Volumes-to-URL).
-    param([string]$BookDir)
-
-    if ([string]::IsNullOrWhiteSpace($BookDir)) { return $null }
-
-    $dbPath = Join-Path $BookDir 'BookData.json'
-    if (-not (Test-Path $dbPath)) { return $null }
-    if (-not $script:pmBookDbCache) { $script:pmBookDbCache = @{} }
-    $stamp = 0
-    try { $stamp = (Get-Item $dbPath).LastWriteTimeUtc.Ticks } catch { $stamp = 0 }
-    $key = "$dbPath|$stamp"
-    if ($script:pmBookDbCache.ContainsKey($key)) { return $script:pmBookDbCache[$key] }
-    try {
-        $json = [System.IO.File]::ReadAllText($dbPath)
-        $db = $json | ConvertFrom-Json
-        $script:pmBookDbCache[$key] = $db
-        if ($script:pmBookDbCache.Count -gt 8) { $script:pmBookDbCache = @{ $key = $db } }
-        return $db
-    } catch {
-        Write-Log "Get-PmBookDatabase: parse failed for '$dbPath' — $($_.Exception.Message)"
-        return $null
-    }
+    $script:pmBookDbCache[$cacheKey] = $db
+    if ($script:pmBookDbCache.Count -gt 8) { $script:pmBookDbCache = @{ $cacheKey = $db } }
+    return $db
 }
 
 function Find-PmBookFigureHtml {
@@ -5070,7 +5593,7 @@ function Show-PmBookTableViewer {
                      Select-Object -First 1 -ExpandProperty FullName
             $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $prCsv -PartsBookName (Sanitize-BookFolderName $BookName)
             # refresh the pre-cross-referenced database for this book
-            Write-PmBookDatabase -BookDir $bookDir -BookName $BookName | Out-Null
+            Update-PmBookSearchIndex -BookDir $bookDir -BookName $BookName | Out-Null
 
             # One-time migration: persist section names into Config.json so
             # the legacy SectionNames.txt file is no longer needed.
@@ -5993,9 +6516,9 @@ function Get-PmSearchPartsRoomRows {
 }
 
 function Get-PmSearchBookIndex {
-    # Per-book row index built from the pre-cross-referenced BookData.json
-    # (CSV fallback), cached for the session.  Warm searches then cost ~1 s
-    # across all 18 handbooks.
+    # Per-book row index derived from the merged section CSVs (via the session
+    # Get-PmBookDatabase cache), cached for the session.  Warm searches then
+    # cost ~1 s across all 18 handbooks.
     param([string]$BookName)
 
     $cfg = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
@@ -6005,12 +6528,9 @@ function Get-PmSearchBookIndex {
     $bookDir = Get-PmBookDirectory -BookName "$BookName" -VolumesToUrlCsvPath "$($bp.Value.VolumesToUrlCsvPath)" -PartsBooksDirectory "$($cfg.PartsBooksDirectory)"
     if (-not $bookDir) { return $null }
 
-    $dbPath  = Join-Path $bookDir 'BookData.json'
     $combDir = Join-Path $bookDir 'CombinedSections'
     $stamp = ''
-    if (Test-Path $dbPath) {
-        try { $stamp = 'db|' + (Get-Item $dbPath).LastWriteTimeUtc.Ticks } catch { $stamp = 'db' }
-    } elseif (Test-Path $combDir) {
+    if (Test-Path $combDir) {
         try {
             $stamp = 'csv|' + (@(Get-ChildItem $combDir -Filter '*.csv' -File | Sort-Object Name |
                 ForEach-Object { "$($_.Length)/$($_.LastWriteTimeUtc.Ticks)" }) -join ',')
@@ -7527,13 +8047,22 @@ function Export-PartsBookFigures {
 
         $htmlPath = Join-Path $htmlCsvDir "Figure $figno.html"
         try {
-            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30
-            if ($resp.StatusCode -eq 200) {
-                Set-Content -Path $htmlPath -Value $resp.Content -Encoding UTF8
-                # Build-time processing (encoding cleanup + static view block).
-                # No figure CSV is produced: the merge parses the HTML directly.
-                Optimize-PmFigureHtmlFile -Path $htmlPath | Out-Null
+            $httpType = 'PmHttp' -as [type]
+            if ($httpType) {
+                # Raw bytes straight to disk (atomic): the optimizer detects the
+                # encoding (BOM / strict UTF-8 / cp1252) afterwards.
+                $bytes = [PmHttp]::GetBytes($url, 30000)
+                $atomicType = 'PmAtomic' -as [type]
+                if ($atomicType) { [PmAtomic]::WriteAllBytes($htmlPath, $bytes) }
+                else { [System.IO.File]::WriteAllBytes($htmlPath, $bytes) }
+            } else {
+                $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30
+                if ($resp.StatusCode -ne 200) { continue }
+                Write-PmTextAtomic -Path $htmlPath -Content $resp.Content -Bom
             }
+            # Build-time processing (encoding cleanup + static view block).
+            # No figure CSV is produced: the merge parses the HTML directly.
+            Optimize-PmFigureHtmlFile -Path $htmlPath | Out-Null
         } catch {
             Write-Log "Export-PartsBookFigures: failed $figno : $($_.Exception.Message)"
         }
@@ -8245,7 +8774,7 @@ function Show-PartsBookCreatorDialog {
                 try {
                     $combined = Merge-PartsBookSections -SourceDir $bookDir -SiteCsvPath $partsRoomCsv -PartsBookName $safeName -ProgressHandle $progress
                 # pre-cross-referenced database (sections + figure index)
-                try { Write-PmBookDatabase -BookDir $bookDir -BookName $bookName | Out-Null } catch { Write-Log "Parts Book Creator: $bookName database write skipped — $($_.Exception.Message)" }
+                try { Update-PmBookSearchIndex -BookDir $bookDir -BookName $bookName | Out-Null } catch { Write-Log "Parts Book Creator: $bookName database write skipped — $($_.Exception.Message)" }
                 } catch {
                     $failures += "$bookName — merge: $($_.Exception.Message)"
                     Write-Log "Parts Book Creator: $bookName merge failed — $($_.Exception.Message)"
@@ -8310,6 +8839,78 @@ function Show-PartsBookCreatorDialog {
 
 # Helper function to parse HTML content into CSV data
 function Update-SinglePartsRoomFromUrl {
+    # Downloads one site's stockroom page, parses it, merges it into the site
+    # CSV and writes the CSV atomically.  C# fast path (PmHttp + PmStockroom):
+    # same rows / merge rules as Update-SinglePartsRoomFromUrlLegacy.
+    # -MarkAllRemoved selects the legacy Update-PartsRoom removed-row rule
+    # (relabel every row absent from the feed, even ones whose QTY is already 0).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SiteID,
+        [Parameter(Mandatory)][string]$SiteName,
+        [Parameter(Mandatory)][string]$TargetCsvPath,
+        [switch]$MarkAllRemoved
+    )
+
+    Write-Log "=== Update-SinglePartsRoomFromUrl: $SiteName (ID $SiteID) ==="
+
+    $targetDir = Split-Path -Path $TargetCsvPath -Parent
+    if (-not (Test-Path $targetDir)) {
+        New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+    }
+    $htmlFilePath = Join-Path $targetDir "$SiteName.html"
+    $url = "$(Get-PmEmarsOrigin)/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$SiteID&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
+
+    $stockType = 'PmStockroom' -as [type]
+    if (-not $stockType) {
+        return (Update-SinglePartsRoomFromUrlLegacy -SiteID $SiteID -SiteName $SiteName -TargetCsvPath $TargetCsvPath)
+    }
+
+    # 1. Download fresh HTML (PmHttp: HttpWebRequest — ~50 ms vs ~2.6 s for
+    #    PowerShell 5.1's Invoke-WebRequest on the stockroom page).
+    try {
+        Write-Log "Downloading $SiteName from $url"
+        $htmlText = $null
+        $httpType = 'PmHttp' -as [type]
+        if ($httpType) { $htmlText = [PmHttp]::GetString($url, 30000) }
+        else { $htmlText = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content }
+        Write-PmTextAtomic -Path $htmlFilePath -Content $htmlText -Bom
+        Write-Log "Saved HTML to $htmlFilePath"
+    } catch {
+        Write-Log "Download failed for $SiteName : $($_.Exception.Message)"
+        return $null
+    }
+
+    # 2. Parse (C#): same cell cleanup + integer coercion as Parse-HTMLToCSV.
+    $parsed = [PmStockroom]::Parse($htmlText)
+    if ($null -eq $parsed -or $parsed.RowCount -eq 0) {
+        Write-Log "No data parsed for $SiteName"
+        return $null
+    }
+    Write-Log "Number of rows found: $($parsed.RowCount + $parsed.SkippedRows + $parsed.InsufficientCells)"
+    Write-Log "Number of parsed data entries: $($parsed.RowCount)"
+
+    # 3. Merge with the existing CSV (preserving book-reference columns) and
+    #    write it atomically.
+    try {
+        $r = [PmStockroom]::MergeAndWrite($TargetCsvPath, $parsed, $SiteName, [bool]$MarkAllRemoved)
+    } catch {
+        Write-Log "Update-SinglePartsRoomFromUrl: merge/write failed for ${SiteName}: $($_.Exception.Message)"
+        return $null
+    }
+    $result = [PSCustomObject]@{
+        SiteName    = $SiteName
+        TotalParsed = $r.TotalParsed
+        Updated     = $r.Updated
+        New         = $r.New
+        Removed     = $r.Removed
+        Rows        = $r.Rows
+    }
+    Write-Log "Updated $SiteName : $($result.Updated) updated, $($result.New) new, $($result.Removed) removed"
+    return $result
+}
+
+function Update-SinglePartsRoomFromUrlLegacy {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$SiteID,
@@ -8464,6 +9065,37 @@ function Parse-HTMLToCSV {
     Write-Log "Processing the downloaded HTML file for $siteName..."
 
     $logPath = Join-Path $config.PartsRoomDirectory "error_log.txt"
+
+    # C# fast path (PmStockroom): same rows, cleanup and coercion as the PS
+    # body below (~16x faster); kept as a fallback for older installs.
+    $stockType = 'PmStockroom' -as [type]
+    if ($stockType) {
+        try {
+            $box = [PmStockroom]::ParseFile($htmlFilePath)
+            if ($null -eq $box -or $box.RowCount -eq 0) { throw "No data rows found in HTML content" }
+            Write-Log "Number of rows found: $($box.RowCount + $box.SkippedRows + $box.InsufficientCells)"
+            if ($box.InsufficientCells -gt 0) { Write-Log "Skipped $($box.InsufficientCells) row(s) with too few cells" }
+            Write-Log "Number of parsed data entries: $($box.RowCount)"
+            $outList = New-Object System.Collections.ArrayList
+            foreach ($r in $box.Rows) {
+                [void]$outList.Add([PSCustomObject]@{
+                    "Part (NSN)" = $r[0]
+                    "Description" = $r[1]
+                    "QTY" = [int]$r[2]
+                    "13 Period Usage" = [int]$r[3]
+                    "Location" = $r[4]
+                    "OEM 1" = $r[5]
+                    "OEM 2" = $r[6]
+                    "OEM 3" = $r[7]
+                })
+            }
+            return $outList
+        } catch {
+            Write-Log "Error: $($_.Exception.Message)"
+            [System.Windows.Forms.MessageBox]::Show("An error occurred while parsing the HTML for $siteName. Please check the log for details.", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            return @()
+        }
+    }
 
     try {
         Write-Log "Reading HTML content from file $htmlFilePath"
@@ -9368,7 +10000,7 @@ function Write-DefaultConfigFile {
 
     $cfg  = New-DefaultConfigObject -Root $Root -ScriptsDir $ScriptsDir
     $path = Join-Path $Root 'Config.json'
-    $cfg | ConvertTo-Json -Depth 12 | Set-Content -Path $path -Encoding UTF8
+    Write-PmTextAtomic -Path $path -Content ($cfg | ConvertTo-Json -Depth 12) -Bom
     return $path
 }
 
@@ -21225,7 +21857,7 @@ function Update-PartsBooks {
                 }
 
                 if ($sectionUpdated) {
-                    $sectionData | Export-Csv -Path $sectionFile.FullName -NoTypeInformation
+                    Write-PmCsvAtomic -Path $sectionFile.FullName -Rows $sectionData
                     $sectionsWithChanges += $sectionName
                     $bookUpdatedParts += $sectionUpdatedParts
                     $totalUpdatedCSVs++
@@ -21415,6 +22047,7 @@ function Update-PartsBooks {
         }
 
         Write-Log "Completed updating book $($book.Name) - Updated $bookUpdatedParts parts"
+        try { Update-PmBookSearchIndex -BookDir $book.Directory -BookName $book.Name | Out-Null } catch { Write-Log "Update-PartsBooks: index refresh failed for $($book.Name): $($_.Exception.Message)" }
     }
 
     $progressForm.Close()
@@ -21519,368 +22152,26 @@ function Update-PartsRoom {
         $progressForm.Show()
         $progressForm.Refresh()
         
-        # Download the HTML content
-        $htmlContent = Invoke-WebRequest -Uri $url -UseBasicParsing
-        $htmlFilePath = Join-Path $config.PartsRoomDirectory "$selectedSiteName.html"
-        Write-Log "Saving HTML content to $htmlFilePath..."
-        Set-Content -Path $htmlFilePath -Value $htmlContent.Content -Encoding UTF8
-        
-        # Update the progress label
-        $progressLabel.Text = "Processing HTML data..."
-        $progressForm.Refresh()
-        
-        # Process the HTML content
-        Write-Log "Processing the downloaded HTML file for $selectedSiteName using DOM..."
-        
         $logPath = Join-Path $config.PartsRoomDirectory "error_log.txt"
-        $htmlDoc = $null
-        
         try {
-            # Read the HTML file content and load it into the DOM
-            # (shared helper with the IHTMLDocument2_write fallback).
-            $htmlFileContent = Get-Content -Path $htmlFilePath -Raw -ErrorAction Stop
-            if ([string]::IsNullOrWhiteSpace($htmlFileContent)) {
-                throw "HTML file content is empty or null"
-            }
-            $htmlDoc = New-PmHtmlDoc -Content $htmlFileContent
-            
-            Write-Log "HTML document loaded into DOM successfully."
-            
-            # Find the main table with the parts data
-            $tables = $htmlDoc.getElementsByTagName("table")
-            $mainTable = $null
-            
-            Write-Log "Found $($tables.length) tables in the document."
-            
-            # Try multiple methods to find the main table
-            foreach ($table in $tables) {
-                # Try with className
-                if ($table.className -eq "MAIN") {
-                    $mainTable = $table
-                    Write-Log "Found main table using className property."
-                    break
-                }
-                
-                # Try with getAttribute
-                try {
-                    if ($table.getAttribute("class") -eq "MAIN") {
-                        $mainTable = $table
-                        Write-Log "Found main table using getAttribute method."
-                        break
-                    }
-                } catch {
-                    # Ignore errors with getAttribute
-                }
-                
-                # Check if it's a wide table with borders and multiple columns
-                try {
-                    if ($table.border -eq "1" -and $table.summary -match "stock") {
-                        $mainTable = $table
-                        Write-Log "Found main table by border and summary attributes."
-                        break
-                    }
-                } catch {
-                    # Ignore errors with border/summary checks
-                }
-            }
-            
-            if ($null -eq $mainTable) {
-                # Last resort: find a table with at least 6 columns
-                foreach ($table in $tables) {
-                    try {
-                        $headerRow = $table.rows.item(0)
-                        if ($headerRow -and $headerRow.cells.length -ge 6) {
-                            $mainTable = $table
-                            Write-Log "Found table with $($headerRow.cells.length) columns, using as main table."
-                            break
-                        }
-                    } catch {
-                        # Ignore errors with checking rows/cells
-                    }
-                }
-            }
-            
-            if ($null -eq $mainTable) {
-                throw "Could not find the main parts table in the HTML content"
-            }
-            
-            # Get all rows from the table
-            $rows = $mainTable.getElementsByTagName("tr")
-            Write-Log "Number of rows found: $($rows.length)"
-            
-            # Initialize array to hold parsed data
-            $parsedData = New-Object System.Collections.ArrayList
+        # Download + parse + merge + write through the shared stockroom engine
+        # (PmHttp download, C# PmStockroom parse/merge, atomic CSV write).
+        $htmlFilePath = Join-Path $config.PartsRoomDirectory "$selectedSiteName.html"
+        $csvFilePath  = Join-Path $config.PartsRoomDirectory "$selectedSiteName.csv"
+        $htmlDoc = $null
+        $existedBefore = Test-Path -LiteralPath $csvFilePath
+        $res = Update-SinglePartsRoomFromUrl -SiteID $selectedSiteID -SiteName $selectedSiteName -TargetCsvPath $csvFilePath -MarkAllRemoved
+        if ($null -eq $res) { throw "Parts Room update failed for $selectedSiteName (see UI.log)" }
+        $progressLabel.Text = "Saving updated data..."
+        $progressForm.Refresh()
+        if ($existedBefore) {
+            Write-Log "Merged data successfully: Updated $($res.Updated) parts, added $($res.New) new parts, marked $($res.Removed) parts as not in current inventory"
+            [System.Windows.Forms.MessageBox]::Show("Parts Room data updated successfully:`n- Updated $($res.Updated) existing parts`n- Added $($res.New) new parts`n- Marked $($res.Removed) parts as not in current inventory", "Update Complete", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        } else {
+            Write-Log "Created new CSV file at $csvFilePath with $($res.Rows) parts"
+            [System.Windows.Forms.MessageBox]::Show("Parts Room data has been created successfully with $($res.Rows) parts.", "Update Complete", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        }
 
-            # Update the progress bar
-            $progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Blocks
-            $progressBar.Maximum = $rows.length
-            $progressBar.Value = 0
-
-            # Process each row (skip first row which is the header).
-            # UI/label updates are throttled and per-row logging was removed:
-            # 21k-row downloads used to spend most of their time repainting
-            # and appending log lines.
-            for ($i = 1; $i -lt $rows.length; $i++) {
-                if (($i % 25) -eq 0) {
-                    $progressBar.Value = $i
-                    $progressLabel.Text = "Processing row $i of $($rows.length)..."
-                    $progressForm.Refresh()
-                    [System.Windows.Forms.Application]::DoEvents()
-                }
-
-                try {
-                    $row = $rows.item($i)
-                    if ($null -eq $row) { continue }
-
-                    # Skip rows that don't have the MAIN class or enough cells
-                    $rowClass = try { $row.className } catch { "" }
-                    if ($rowClass -ne "MAIN" -and $rowClass -ne "HILITE") { continue }
-                    
-                    # Get all cells in the row
-                    $cells = $row.getElementsByTagName("td")
-                    
-                    if ($null -eq $cells -or $cells.length -lt 6) {
-                        Write-Log "Skipping row $i - insufficient cells (found: $(if ($null -eq $cells) { "null" } else { $cells.length }))"
-                        continue
-                    }
-                    
-                    # Extract part information from cells safely
-                    $partNSN = try { $cells.item(0).innerText.Trim() } catch { "" }
-                    $description = try { $cells.item(1).innerText.Trim() } catch { "" }
-                    $qtyText = try { $cells.item(2).innerText } catch { "0" }
-                    $usageText = try { $cells.item(3).innerText } catch { "0" }
-                    $location = try { $cells.item(5).innerText.Trim() } catch { "" }
-
-                    # Scraper cleanup: no markup / newlines in the CSV values.
-                    $partNSN     = Format-PmCellText $partNSN
-                    $description = Format-PmCellText $description
-                    $location    = Format-PmCellText $location
-                    $qtyText     = Format-PmCellText $qtyText
-                    $usageText   = Format-PmCellText $usageText
-                    
-                    # Use regex to extract digits only
-                    $qty = [int]($qtyText -replace '[^\d]', '')
-                    $usage = [int]($usageText -replace '[^\d]', '')
-                    
-                    # Extract OEM information from cell 4 safely
-                    $oem1 = ""
-                    $oem2 = ""
-                    $oem3 = ""
-                    
-                    try {
-                        $oemCell = $cells.item(4)
-                        if ($oemCell) {
-                            $oemDivs = $oemCell.getElementsByTagName("div")
-                            
-                            if ($oemDivs -and $oemDivs.length -gt 0) {
-                                # Process each div to extract OEM information
-                                for ($j = 0; $j -lt $oemDivs.length; $j++) {
-                                    try {
-                                        $oemDiv = $oemDivs.item($j)
-                                        if ($oemDiv) {
-                                            $oemText = $oemDiv.innerText.Trim()
-                                            
-                                            # Extract OEM number from text like "OEM:1 12345"
-                                            if ($oemText -match "OEM:1\s+(.+)") {
-                                                $oem1 = $matches[1]
-                                            } elseif ($oemText -match "OEM:2\s+(.+)") {
-                                                $oem2 = $matches[1]
-                                            } elseif ($oemText -match "OEM:3\s+(.+)") {
-                                                $oem3 = $matches[1]
-                                            }
-                                        }
-                                    } catch {
-                                        Write-Log "Warning: Error processing OEM div $j in row $i : $($_.Exception.Message)"
-                                    }
-                                }
-                            }
-                        }
-                    } catch {
-                        Write-Log "Warning: Error processing OEM cell in row $i : $($_.Exception.Message)"
-                    }
-                    
-                    # Create object with parsed data
-                    [void]$parsedData.Add([PSCustomObject]@{
-                        "Part (NSN)" = $partNSN
-                        "Description" = $description
-                        "QTY" = $qty
-                        "13 Period Usage" = $usage
-                        "Location" = $location
-                        "OEM 1" = $oem1
-                        "OEM 2" = $oem2
-                        "OEM 3" = $oem3
-                    })
-                } catch {
-                    Write-Log "Error processing row $i : $($_.Exception.Message)"
-                    # Continue with next row instead of stopping
-                }
-            }
-            
-            Write-Log "Number of parsed data entries: $($parsedData.Count)"
-            
-            if ($parsedData.Count -eq 0) {
-                throw "No data parsed from HTML content"
-            }
-            
-            # Check if there's an existing CSV file with parts book data that we need to preserve
-            $tempCsvPath = Join-Path $config.PartsRoomDirectory "temp_$selectedSiteName.csv"
-            $csvFilePath = Join-Path $config.PartsRoomDirectory "$selectedSiteName.csv"
-            $existingData = $null
-            
-            if (Test-Path $csvFilePath) {
-                Write-Log "Found existing CSV file. Will merge with new data..."
-                $progressLabel.Text = "Merging with existing data..."
-                $progressForm.Refresh()
-                
-                # Load the existing data
-                $existingData = Import-Csv -Path $csvFilePath
-                
-                # Identify column names from book references (any column not in the base set)
-                $baseColumns = @("Part (NSN)", "Description", "QTY", "13 Period Usage", "Location", "OEM 1", "OEM 2", "OEM 3", "Changed Part (NSN)")
-                $bookColumns = $existingData[0].PSObject.Properties.Name | Where-Object { $baseColumns -notcontains $_ }
-                Write-Log "Found book reference columns: $($bookColumns -join ', ')"
-                
-                # First, export the new data to a temporary file
-                $parsedData | Export-Csv -Path $tempCsvPath -NoTypeInformation
-                
-                # Now read it back to ensure formatting is consistent
-                $newData = Import-Csv -Path $tempCsvPath
-                
-                # Add any missing columns from the existing data to the new data
-                foreach ($column in $bookColumns) {
-                    if ($newData[0].PSObject.Properties.Name -notcontains $column) {
-                        $newData | ForEach-Object { $_ | Add-Member -NotePropertyName $column -NotePropertyValue "" }
-                    }
-                }
-                
-                # Add 'Changed Part (NSN)' column if it doesn't exist
-                if ($newData[0].PSObject.Properties.Name -notcontains 'Changed Part (NSN)') {
-                    $newData | ForEach-Object { $_ | Add-Member -NotePropertyName 'Changed Part (NSN)' -NotePropertyValue "" }
-                }
-                
-                # Update progress for the merge operation
-                $progressBar.Value = 0
-                $progressBar.Maximum = $newData.Count
-                
-                # Create a dictionary for faster lookups of existing data
-                $existingDict = @{}
-                foreach ($item in $existingData) {
-                    if (-not [string]::IsNullOrEmpty($item.'Part (NSN)')) {
-                        $existingDict[$item.'Part (NSN)'] = $item
-                    }
-                }
-                
-                # Counters for stats
-                $updatedCount = 0
-                $newCount = 0
-                
-                # Process each item in the new data
-                for ($i = 0; $i -lt $newData.Count; $i++) {
-                    $progressBar.Value = $i
-                    if ($i % 10 -eq 0) {  # Update the label less frequently for performance
-                        $progressLabel.Text = "Merging item $i of $($newData.Count)..."
-                        $progressForm.Refresh()
-                    }
-                    
-                    $item = $newData[$i]
-                    $partNSN = $item.'Part (NSN)'
-                    
-                    # Skip items with no Part (NSN)
-                    if ([string]::IsNullOrEmpty($partNSN)) {
-                        continue
-                    }
-                    
-                    # Check if this part exists in the existing data
-                    if ($existingDict.ContainsKey($partNSN)) {
-                        # Update QTY and Location from new data
-                        $existingItem = $existingDict[$partNSN]
-                        
-                        # Check if QTY or Location has changed
-                        if ($existingItem.QTY -ne $item.QTY -or $existingItem.Location -ne $item.Location) {
-                            $existingItem.QTY = $item.QTY
-                            $existingItem.Location = $item.Location
-                            $existingItem.'13 Period Usage' = $item.'13 Period Usage'
-                            $updatedCount++
-                            Write-Log "Updated part ${partNSN}: QTY=$($item.QTY), Location=$($item.Location)"
-                        }
-                        
-                        # Update OEM information if it's more complete in the new data
-                        if ([string]::IsNullOrEmpty($existingItem.'OEM 1') -and -not [string]::IsNullOrEmpty($item.'OEM 1')) {
-                            $existingItem.'OEM 1' = $item.'OEM 1'
-                        }
-                        if ([string]::IsNullOrEmpty($existingItem.'OEM 2') -and -not [string]::IsNullOrEmpty($item.'OEM 2')) {
-                            $existingItem.'OEM 2' = $item.'OEM 2'
-                        }
-                        if ([string]::IsNullOrEmpty($existingItem.'OEM 3') -and -not [string]::IsNullOrEmpty($item.'OEM 3')) {
-                            $existingItem.'OEM 3' = $item.'OEM 3'
-                        }
-                    } else {
-                        # This is a new part, add it to the existing data with empty book references
-                        foreach ($column in $bookColumns) {
-                            if ($item.PSObject.Properties.Name -notcontains $column) {
-                                $item | Add-Member -NotePropertyName $column -NotePropertyValue ""
-                            }
-                        }
-                        
-                        # Add to the dictionary for future reference
-                        $existingDict[$partNSN] = $item
-                        
-                        # Add to the existing data list
-                        $existingData += $item
-                        $newCount++
-                        Write-Log "Added new part: $partNSN"
-                    }
-                }
-                
-                # Now check for parts that exist in the existing data but not in the new data
-                # They might have been removed from inventory.
-                # (Hashtable lookup — the old nested scan was O(existing × new).)
-                $incomingNsn = @{}
-                foreach ($newItem in $newData) {
-                    $nsn = "$($newItem.'Part (NSN)')"
-                    if (-not [string]::IsNullOrEmpty($nsn)) { $incomingNsn[$nsn] = $true }
-                }
-                $removedParts = New-Object System.Collections.ArrayList
-                foreach ($existingItem in $existingData) {
-                    $partNSN = $existingItem.'Part (NSN)'
-                    if (-not [string]::IsNullOrEmpty($partNSN)) {
-                        if (-not $incomingNsn.ContainsKey($partNSN)) {
-                            # Mark this part as potentially removed from inventory
-                            $existingItem.QTY = "0"
-                            $existingItem.Location = "Not in current inventory"
-                            [void]$removedParts.Add($partNSN)
-                        }
-                    }
-                }
-                
-                if ($removedParts.Count -gt 0) {
-                    Write-Log "Marked $($removedParts.Count) parts as not in current inventory"
-                }
-                
-                # Export the updated data back to the main CSV file
-                $progressLabel.Text = "Saving updated data..."
-                $progressForm.Refresh()
-                
-                $existingData | Export-Csv -Path $csvFilePath -NoTypeInformation
-                
-                # Clean up the temporary file
-                if (Test-Path $tempCsvPath) {
-                    Remove-Item -Path $tempCsvPath -Force
-                }
-                
-                Write-Log "Merged data successfully: Updated $updatedCount parts, added $newCount new parts, marked $($removedParts.Count) parts as not in current inventory"
-                [System.Windows.Forms.MessageBox]::Show("Parts Room data updated successfully:`n- Updated $updatedCount existing parts`n- Added $newCount new parts`n- Marked $($removedParts.Count) parts as not in current inventory", "Update Complete", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-            } else {
-                # No existing file, just save the new data
-                $progressLabel.Text = "Saving data to CSV..."
-                $progressForm.Refresh()
-                
-                # Export parsed data to CSV
-                $parsedData | Export-Csv -Path $csvFilePath -NoTypeInformation
-                Write-Log "Created new CSV file at $csvFilePath with $($parsedData.Count) parts"
-                [System.Windows.Forms.MessageBox]::Show("Parts Room data has been created successfully with $($parsedData.Count) parts.", "Update Complete", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-            }
-            
             # Now check if we need to update the Excel file
             $excelFilePath = Join-Path $config.PartsRoomDirectory "$selectedSiteName.xlsx"
             if (Test-Path $excelFilePath) {
@@ -22046,38 +22337,18 @@ function Add-SameDayPartsRoom {
             Write-Log "Created directory: $sameDayPartsRoomDir"
         }
 
-        # Process each selected site
+        # Process each selected site through the shared stockroom engine
+        # (download + C# parse + atomic CSV write).
         foreach ($site in $selectedSites) {
             $SiteID = $site.SiteID
             $siteName = $site.FullName
-
-            # Get site URL from Sites.csv
-            $siteInfo = $sites | Where-Object { $_.'Site ID' -eq $SiteID }
-            if ($siteInfo) {
-                $siteUrl = "$(Get-PmEmarsOrigin)/pemarsnp/nm_national_stock.stockroom_by_site?p_site_id=$($SiteID)&p_search_type=DESC&p_search_string=&p_boh_radio=-1"
-
-                if ($siteUrl) {
-                    # Download HTML
-                    Write-Log "Downloading HTML content for site $siteName..."
-                    $htmlContent = Invoke-WebRequest -Uri $siteUrl -UseBasicParsing
-
-                    # Save HTML to a file
-                    $htmlFilePath = Join-Path $sameDayPartsRoomDir "$siteName.html"
-                    $htmlContent.Content | Out-File -FilePath $htmlFilePath -Encoding UTF8
-                    Write-Log "Downloaded HTML for site $siteName to $htmlFilePath"
-
-                    # Parse HTML into CSV
-                    $parsedData = Parse-HTMLToCSV -htmlFilePath $htmlFilePath -siteName $siteName
-
-                    # Save CSV file named after the site
-                    $csvFilePath = Join-Path $sameDayPartsRoomDir "$siteName.csv"
-                    $parsedData | Export-Csv -Path $csvFilePath -NoTypeInformation
-                    Write-Log "Parsed HTML and saved CSV for site $siteName to $csvFilePath"
-                } else {
-                    Write-Log "URL not found for site $SiteID"
-                }
-            } else {
-                Write-Log "Site information not found for site $SiteID"
+            $csvFilePath = Join-Path $sameDayPartsRoomDir "$siteName.csv"
+            try {
+                $r = Update-SinglePartsRoomFromUrl -SiteID $SiteID -SiteName $siteName -TargetCsvPath $csvFilePath
+                if ($r) { Write-Log "Parsed HTML and saved CSV for site $siteName to $csvFilePath ($($r.Rows) rows)" }
+                else { Write-Log "Update failed for site $siteName" }
+            } catch {
+                Write-Log "Update failed for site $siteName : $($_.Exception.Message)"
             }
         }
 
