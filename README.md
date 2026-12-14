@@ -196,6 +196,23 @@ Measured on this 18-book install (fresh PowerShell 5.1 process, real data):
 
 `BookIndex.tsv` is written next to `BookData.json` by `Write-PmBookDatabase`; if it is absent the
 PowerShell index path still answers the search correctly (just slower for that session).
+#### View and merge accelerators (second pass)
+
+| Class | Job | Before (PowerShell) | After (C#) |
+|---|---|---|---|
+| `PmCsvFast` + `PmSheetBuilder` | CSV read, CSV→rows, DataTable build for both viewers | 317 ms CSV read (10,921 rows) / 709 ms DataTable build (MS-266) | **16 ms** / **90 ms** |
+| `PmHtmlTable` | parts-table parse of figure HTML (merge + converter) | ~59 ms per figure | **~9 ms per figure** |
+| `PmBookMerger` | the whole merge: figure parse + NSN/OEM first-match indexes + site-row join/mutation + CSV write | 2.59 s (MS-174, 5 figures) / 3.34 s (MS-243, 25 figures) | **0.22 s** / **0.90 s** |
+
+Verified byte-identical output: the C# merge produced the same section CSVs and the same
+updated 21,383-line site CSV as the PowerShell merge on both fixtures. `Merge-PartsBookSections`
+now calls the C# merger and falls back to `Merge-PartsBookSectionsLegacy` (the original body) if
+anything throws.
+
+`Get-PmBookSectionSheets` reads the section CSVs through `PmSheetBuilder` (MS-266: 684 ms cold /
+580 ms warm and 709 ms DataTable build before → **125 ms cold / 13 ms warm**; 90 ms tabs);
+`Add-PmSheetTabs` builds DataTables through `PmSheetBuilder.ToDataTable`; `PmCsvReader.ReadFile`
+delegates to the C# CSV reader (the PS class remains for callers that reference it).
 ### Known limitations on this branch
 
 - The **first** search of a session warms the per-book indexes (measured ~24 s on

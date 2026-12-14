@@ -449,6 +449,18 @@ class PmPartMatcher {
 # feeds it.
 class PmCsvReader {
     static [object] ReadFile([string]$Path) {
+        # C# fast path (PmSheetBuilder): same parse rules, ~10x faster.
+        # Reflection is used because this PS class is compiled before the
+        # Add-Type blocks run, so [PmSheetBuilder] is unknown at parse time.
+        try {
+            $t = 'PmSheetBuilder' -as [type]
+            if ($null -ne $t) {
+                $box = $t.GetMethod('ReadCsvFile').Invoke($null, @($Path, 'Sheet1'))
+                if ($null -ne $box) {
+                    return [pscustomobject]@{ Name = $box.Name; Headers = $box.Headers; Rows = $box.Rows }
+                }
+            }
+        } catch { }
         $lines   = New-Object System.Collections.Generic.List[object[]]
         $headers = $null
         $sr = New-Object System.IO.StreamReader($Path)
@@ -1841,6 +1853,571 @@ public class PmRoomEngine
         }
         if (cur.Length > 0 || fields.Count > 0) { fields.Add(cur.ToString()); rows.Add(fields.ToArray()); }
         return rows;
+    }
+}
+
+"@ -ErrorAction SilentlyContinue
+
+Add-Type -ReferencedAssemblies System.Data, System.Xml -TypeDefinition @"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Data;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+// ============================================================================
+// PmSheetBuilder / PmCsvFast — fast CSV reading for the in-app viewers.
+//
+// PowerShell's PmCsvReader class parsed 10,921 rows in ~317 ms and
+// Add-PmSheetTabs built DataTables one Rows.Add at a time (~709 ms for the
+// 14,358-row MS-266 book).  These read the same files and build the same
+// DataTables in C#.
+// ============================================================================
+public static class PmCsvFast
+{
+    // RFC-4180-style parse matching PmCsvReader.ReadFile's rules:
+    // quoted fields, "" escapes, embedded newlines, CR/LF handling, and a
+    // trailing record without a final newline.
+    public static string[][] ParseFile(string path)
+    {
+        List<string[]> rows = new List<string[]>();
+        string text;
+        using (StreamReader sr = new StreamReader(path, Encoding.UTF8, true)) { text = sr.ReadToEnd(); }
+        List<string> cells = new List<string>();
+        StringBuilder f = new StringBuilder();
+        bool inQ = false;
+        bool first = true;
+        string[] headers = null;
+        int i = 0, n = text.Length;
+        while (i < n)
+        {
+            char c = text[i];
+            if (inQ)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < n && text[i + 1] == '"') { f.Append('"'); i += 2; continue; }
+                    inQ = false; i++; continue;
+                }
+                f.Append(c); i++; continue;
+            }
+            if (c == '"') { inQ = true; i++; continue; }
+            if (c == ',') { cells.Add(f.ToString()); f.Length = 0; i++; continue; }
+            if (c == '\r') { i++; continue; }
+            if (c == '\n')
+            {
+                cells.Add(f.ToString()); f.Length = 0;
+                if (first) { headers = cells.ToArray(); first = false; } else rows.Add(cells.ToArray());
+                cells.Clear(); i++; continue;
+            }
+            f.Append(c); i++;
+        }
+        if (f.Length > 0 || cells.Count > 0)
+        {
+            cells.Add(f.ToString()); f.Length = 0;
+            if (first) headers = cells.ToArray(); else rows.Add(cells.ToArray());
+        }
+        List<string[]> all = new List<string[]>();
+        if (headers != null) all.Add(headers);
+        all.AddRange(rows);
+        return all.ToArray();
+    }
+
+    public static string CsvLine(string[] fields)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < fields.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append('"').Append((fields[i] ?? "").Replace("\"", "\"\"")).Append('"');
+        }
+        return sb.ToString();
+    }
+}
+
+public class PmSheetBox
+{
+    public string Name;
+    public string[] Headers;
+    public string[][] Rows;
+    public bool Empty;
+}
+
+// Wrapper so PowerShell reads figure rows through a property (property access
+// never unrolls a single-row string[][], unlike a direct method return).
+public class PmRowsBox
+{
+    public string[][] Rows;
+}
+
+public static class PmSheetBuilder
+{
+    public static PmSheetBox ReadCsvFile(string path, string name)
+    {
+        PmSheetBox box = new PmSheetBox();
+        box.Name = name;
+        string[][] all = PmCsvFast.ParseFile(path);
+        if (all.Length == 0)
+        {
+            box.Headers = new string[] { "A" };
+            box.Rows = new string[0][];
+            box.Empty = true;
+            return box;
+        }
+        string[] headers = all[0];
+        bool anyNamed = false;
+        for (int i = 0; i < headers.Length; i++) { if (!string.IsNullOrEmpty((headers[i] ?? "").Trim())) { anyNamed = true; break; } }
+        if (!anyNamed)
+        {
+            // all-blank header row => malformed (mirrors Get-PmBookSectionSheets)
+            box.Headers = new string[] { "(malformed)" };
+            box.Rows = new string[0][];
+            box.Empty = true;
+            return box;
+        }
+        string[][] rows = new string[all.Length - 1][];
+        for (int r = 1; r < all.Length; r++) rows[r - 1] = all[r];
+        box.Headers = headers;
+        box.Rows = rows;
+        box.Empty = (rows.Length == 0);
+        return box;
+    }
+
+    public static PmSheetBox[] ReadCsvFiles(string[] paths, string[] names)
+    {
+        List<PmSheetBox> list = new List<PmSheetBox>();
+        for (int i = 0; i < paths.Length; i++)
+        {
+            string n = (names != null && i < names.Length) ? names[i] : Path.GetFileNameWithoutExtension(paths[i]);
+            try { list.Add(ReadCsvFile(paths[i], n)); }
+            catch
+            {
+                PmSheetBox b = new PmSheetBox();
+                b.Name = n; b.Headers = new string[] { "(malformed)" }; b.Rows = new string[0][]; b.Empty = true;
+                list.Add(b);
+            }
+        }
+        return list.ToArray();
+    }
+
+    // Same column naming and row padding as Add-PmSheetTabs did in PowerShell.
+    public static DataTable ToDataTable(object headersObj, object rowsObj, int maxRows, out bool truncated)
+    {
+        truncated = false;
+        DataTable dt = new DataTable();
+        List<string> headers = new List<string>();
+        if (headersObj != null)
+        {
+            IEnumerable he = headersObj as IEnumerable;
+            if (he != null && !(headersObj is string)) { foreach (object h in he) headers.Add(h == null ? "" : Convert.ToString(h)); }
+            else headers.Add(Convert.ToString(headersObj));
+        }
+        Dictionary<string, int> used = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string raw in headers)
+        {
+            string name = raw ?? "";
+            if (string.IsNullOrEmpty(name.Trim())) name = "(blank)";
+            if (used.ContainsKey(name)) { used[name] = used[name] + 1; name = name + " (" + used[name] + ")"; }
+            else used[name] = 0;
+            dt.Columns.Add(name);
+        }
+        int colCount = dt.Columns.Count;
+        if (colCount == 0) { dt.Columns.Add("A"); colCount = 1; }
+
+        IEnumerable re = rowsObj as IEnumerable;
+        if (re != null && !(rowsObj is string))
+        {
+            int rowNo = 0;
+            foreach (object rowObj in re)
+            {
+                if (rowNo >= maxRows) { truncated = true; break; }
+                object[] vals = new object[colCount];
+                for (int c = 0; c < colCount; c++) vals[c] = "";
+                IEnumerable cells = rowObj as IEnumerable;
+                if (cells != null && !(rowObj is string))
+                {
+                    int c = 0;
+                    foreach (object cell in cells) { if (c >= colCount) break; vals[c] = cell == null ? "" : Convert.ToString(cell); c++; }
+                }
+                dt.Rows.Add(vals);
+                rowNo++;
+            }
+        }
+        return dt;
+    }
+}
+
+// ============================================================================
+// PmHtmlTable — the parts-table parse of a figure page (C# version of
+// Get-PmFigurePartsTableHtml + ConvertFrom-PmFigurePartsTableHtml).
+// ============================================================================
+public static class PmHtmlTable
+{
+    public static readonly string[] FigureHeaders = new string[] { "NO.", "PART DESCRIPTION", "REF.", "STOCK NO.", "PART NO.", "CAGE" };
+
+    public static string[][] ReadFigureRows(string htmlPath)
+    {
+        string html;
+        using (StreamReader sr = new StreamReader(htmlPath, Encoding.UTF8, true)) { html = sr.ReadToEnd(); }
+        return ParseFigureRows(html);
+    }
+
+    public static PmRowsBox ReadFigureRowsBox(string htmlPath)
+    {
+        string[][] rows = ReadFigureRows(htmlPath);
+        if (rows == null) return null;
+        PmRowsBox box = new PmRowsBox();
+        box.Rows = rows;
+        return box;
+    }
+
+    public static PmRowsBox ParseFigureRowsBox(string html)
+    {
+        string[][] rows = ParseFigureRows(html);
+        if (rows == null) return null;
+        PmRowsBox box = new PmRowsBox();
+        box.Rows = rows;
+        return box;
+    }
+
+    public static string[][] ParseFigureRows(string html)
+    {
+        if (string.IsNullOrEmpty(html)) return null;
+        RegexOptions opt = RegexOptions.IgnoreCase | RegexOptions.Singleline;
+        string content = Regex.Replace(html, "<script[^>]*>.*?</script>", " ", opt);
+        content = Regex.Replace(content, "<style[^>]*>.*?</style>", " ", opt);
+
+        string table = null;
+        string[] patterns = new string[] {
+            "<table[^>]*border\\s*=\\s*\"?#?1\"?[^>]*cols\\s*=\\s*\"?#?5\"?[^>]*bordercolor\\s*=\\s*\"?#?808080\"?[^>]*>(.*?)</table>",
+            "<table[^>]*bordercolor\\s*=\\s*\"?#?808080\"?[^>]*cols\\s*=\\s*\"?#?5\"?[^>]*>(.*?)</table>",
+            "<table[^>]*cols\\s*=\\s*\"?#?5\"?[^>]*>(.*?)</table>"
+        };
+        foreach (string p in patterns)
+        {
+            Match m = Regex.Match(content, p, opt);
+            if (m.Success) { table = m.Groups[1].Value; break; }
+        }
+        if (table == null)
+        {
+            // Fallback: the table whose rows carry the most cells (>=5 per row).
+            string best = null;
+            int bestRows = 0;
+            foreach (Match tm in Regex.Matches(content, "<table\\b[^>]*>(.*?)</table>", opt))
+            {
+                string body = tm.Groups[1].Value;
+                int good = 0;
+                foreach (Match rm in Regex.Matches(body, "<tr[^>]*>(.*?)</tr>", opt))
+                {
+                    int cellCount = Regex.Matches(rm.Groups[1].Value, "<(td|th)\\b[^>]*>", RegexOptions.IgnoreCase).Count;
+                    if (cellCount >= 5) good++;
+                }
+                if (good > bestRows) { bestRows = good; best = body; }
+            }
+            if (best != null && bestRows >= 1) table = best;
+        }
+        if (table == null) return null;
+        table = Regex.Replace(table, "<tr[^>]*class\\s*=\\s*\"?[^\">]*TOTALS[^\">]*\"?[^>]*>.*?</tr>", "", opt);
+
+        List<string[]> rows = new List<string[]>();
+        MatchCollection rowMatches = Regex.Matches(table, "<tr[^>]*>(.*?)</tr>", opt);
+        // skip the two header rows, same as the original converter
+        for (int r = 2; r < rowMatches.Count; r++)
+        {
+            MatchCollection cellMatches = Regex.Matches(rowMatches[r].Groups[1].Value, "<(?:td|th)\\b[^>]*>(.*?)</(?:td|th)>", opt);
+            if (cellMatches.Count == 0) continue;
+            string[] vals = new string[6];
+            bool allEmpty = true;
+            for (int c = 0; c < 6; c++)
+            {
+                vals[c] = c < cellMatches.Count ? CleanCell(cellMatches[c].Groups[1].Value) : "";
+                if (vals[c] != "") allEmpty = false;
+            }
+            if (allEmpty) continue;
+            rows.Add(vals);
+        }
+        return rows.ToArray();
+    }
+
+    // One table cell's HTML -> plain cell text (same steps as ConvertFrom-PmFigureCellHtml).
+    public static string CleanCell(string cellHtml)
+    {
+        string t = cellHtml ?? "";
+        t = Regex.Replace(t, "<br\\s*/?>", " | ", RegexOptions.IgnoreCase);
+        t = Regex.Replace(t, "</(?:div|p|li|tr|td|th|h[1-6])\\s*>", " | ", RegexOptions.IgnoreCase);
+        t = Regex.Replace(t, "<[^>]+>", "");
+        t = t.Replace("&nbsp;", " ").Replace("&amp;", "&").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&#39;", "'");
+        t = Regex.Replace(t, "\\s+", " ").Trim();
+        t = Regex.Replace(t, "(\\s*\\|\\s*)+", " | ");
+        t = Regex.Replace(t, "^[\\s|]+|[\\s|]+$", "");
+        int cut = t.IndexOf('<');
+        if (cut >= 0) t = t.Substring(0, cut).Trim();
+        return t;
+    }
+}
+
+// ============================================================================
+// PmBookMerger — the merge (figure pages + parts room -> CombinedSections)
+// in C#.  Same behaviour as Merge-PartsBookSections' PowerShell body:
+// NSN first-match-wins index, then OEM 1/2/3 first-match-wins index, site-row
+// mutation (Changed Part / Part (NSN) / book column), "Not Stocked Locally"
+// and "Site data not available" markers, numeric section/figure ordering,
+// CSV quoting identical to Export-Csv.
+// ============================================================================
+public class PmMergeResult
+{
+    public string CombinedDir;
+    public int Sections;
+    public int Rows;
+    public int Figures;
+    public double Seconds;
+}
+
+public static class PmBookMerger
+{
+    public static PmMergeResult Merge(string sourceDir, string siteCsvPath, string partsBookName, Action<int, int, string> onProgress)
+    {
+        DateTime start = DateTime.Now;
+        PmMergeResult result = new PmMergeResult();
+        string combinedDir = Path.Combine(sourceDir, "CombinedSections");
+        if (!Directory.Exists(combinedDir)) Directory.CreateDirectory(combinedDir);
+        result.CombinedDir = combinedDir;
+
+        // ---- figure inventory: HTML is the source of truth, CSV fallback ----
+        string figDir = Path.Combine(sourceDir, "HTML and CSV Files");
+        Dictionary<string, string> byBase = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (Directory.Exists(figDir))
+        {
+            foreach (string p in Directory.GetFiles(figDir, "Figure *.html")) byBase[Path.GetFileNameWithoutExtension(p)] = p;
+            foreach (string p in Directory.GetFiles(figDir, "Figure *.csv"))
+            {
+                string b = Path.GetFileNameWithoutExtension(p);
+                if (!byBase.ContainsKey(b)) byBase[b] = p;
+            }
+        }
+        List<string> bases = new List<string>(byBase.Keys);
+        bases.Sort(StringComparer.Ordinal);
+        result.Figures = bases.Count;
+
+        // ---- group by section number (numeric ascending) ----
+        SortedDictionary<int, List<string>> groups = new SortedDictionary<int, List<string>>();
+        foreach (string b in bases)
+        {
+            Match m = Regex.Match(b, "Figure\\s+(\\d+)-\\d+");
+            int sec = m.Success ? int.Parse(m.Groups[1].Value) : 9999;
+            if (!groups.ContainsKey(sec)) groups[sec] = new List<string>();
+            groups[sec].Add(b);
+        }
+
+        // ---- site data + indexes ----
+        string[][] site = null;
+        List<string> siteHeaders = new List<string>();
+        int iPartNsn = -1, iLoc = -1, iQty = -1, iO1 = -1, iO2 = -1, iO3 = -1, iChg = -1, iBook = -1;
+        string bookCol = "";
+        Dictionary<string, int> nsnIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> oemIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(siteCsvPath) && File.Exists(siteCsvPath))
+        {
+            string[][] raw = PmCsvFast.ParseFile(siteCsvPath);
+            if (raw.Length > 0)
+            {
+                siteHeaders.AddRange(raw[0]);
+                iPartNsn = FindCol(siteHeaders, "Part (NSN)");
+                iLoc = FindCol(siteHeaders, "Location");
+                iQty = FindCol(siteHeaders, "QTY");
+                iO1 = FindCol(siteHeaders, "OEM 1"); iO2 = FindCol(siteHeaders, "OEM 2"); iO3 = FindCol(siteHeaders, "OEM 3");
+                iChg = FindCol(siteHeaders, "Changed Part (NSN)");
+                if (iChg < 0) { siteHeaders.Add("Changed Part (NSN)"); iChg = siteHeaders.Count - 1; }
+                bookCol = Regex.Replace(Regex.Replace(partsBookName ?? "", "[^\\w\\s-]", ""), "\\s+", " ");
+                iBook = FindCol(siteHeaders, bookCol);
+                if (iBook < 0) { siteHeaders.Add(bookCol); iBook = siteHeaders.Count - 1; }
+                site = new string[raw.Length - 1][];
+                for (int r = 1; r < raw.Length; r++)
+                {
+                    string[] src = raw[r];
+                    string[] dst = new string[siteHeaders.Count];
+                    for (int c = 0; c < dst.Length; c++) dst[c] = c < src.Length ? (src[c] ?? "") : "";
+                    site[r - 1] = dst;
+                }
+                for (int i = 0; i < site.Length; i++)
+                {
+                    string nsn = iPartNsn >= 0 ? (site[i][iPartNsn] ?? "") : "";
+                    if (nsn.Length > 0 && !nsnIndex.ContainsKey(nsn)) nsnIndex[nsn] = i;
+                    int[] oi = new int[] { iO1, iO2, iO3 };
+                    for (int k = 0; k < 3; k++)
+                    {
+                        string ov = oi[k] >= 0 ? (site[i][oi[k]] ?? "") : "";
+                        if (ov.Length > 0 && !oemIndex.ContainsKey(ov)) oemIndex[ov] = i;
+                    }
+                }
+            }
+        }
+
+        // ---- per section ----
+        int secIdx = 0;
+        int totalRows = 0;
+        foreach (KeyValuePair<int, List<string>> kv in groups)
+        {
+            int figNum = kv.Key;
+            List<string> figs = kv.Value;
+            figs.Sort(delegate(string a, string b) { return FigNum(a).CompareTo(FigNum(b)); });
+            if (onProgress != null) { try { onProgress(secIdx, groups.Count, "Merging section " + figNum + " (" + (secIdx + 1) + " of " + groups.Count + ")..."); } catch { } }
+
+            List<string[]> outRows = new List<string[]>();
+            List<string> outHeaders = null;
+            foreach (string baseName in figs)
+            {
+                string path = byBase[baseName];
+                string[][] srcRows = null;
+                string[] srcHeaders = null;
+                try
+                {
+                    if (path.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+                    {
+                        srcRows = PmHtmlTable.ReadFigureRows(path);
+                        if (srcRows == null) continue;   // drawing-only page, no parts table
+                        srcHeaders = PmHtmlTable.FigureHeaders;
+                    }
+                    else
+                    {
+                        string[][] csv = PmCsvFast.ParseFile(path);
+                        if (csv.Length > 0) { srcHeaders = csv[0]; srcRows = new string[csv.Length - 1][]; for (int q = 1; q < csv.Length; q++) srcRows[q - 1] = csv[q]; }
+                    }
+                }
+                catch { continue; }
+                if (srcRows == null || srcRows.Length == 0) continue;
+
+                // header map (Location/QTY appended when the source lacks them)
+                List<string> headers = new List<string>();
+                headers.AddRange(srcHeaders);
+                if (FindCol(headers, "Location") < 0) headers.Add("Location");
+                if (FindCol(headers, "QTY") < 0) headers.Add("QTY");
+                if (outHeaders == null) outHeaders = headers;
+                int iNo = FindCol(headers, "NO."), iDesc = FindCol(headers, "PART DESCRIPTION"), iRef = FindCol(headers, "REF."),
+                    iStock = FindCol(headers, "STOCK NO."), iPart = FindCol(headers, "PART NO."), iCage = FindCol(headers, "CAGE"),
+                    iLoc2 = FindCol(headers, "Location"), iQty2 = FindCol(headers, "QTY");
+
+                foreach (string[] row in srcRows)
+                {
+                    string stock = ColAt(row, iStock), part = ColAt(row, iPart), cage = ColAt(row, iCage),
+                           locIn = ColAt(row, iLoc2), qtyIn = ColAt(row, iQty2);
+                    if (stock == "" && part == "" && cage == "" && locIn == "") continue;
+                    string refv = ColAt(row, iRef);
+                    if (refv == "") refv = "Figure " + Regex.Replace(baseName, "^Figure\\s+", "");
+
+                    string newLoc = "", newQty = "";
+                    if (site != null)
+                    {
+                        int matchIdx = -1;
+                        if (stock.Length > 0) { int found; if (nsnIndex.TryGetValue(stock, out found)) matchIdx = found; }
+                        if (matchIdx >= 0)
+                        {
+                            newLoc = FormatPmCell(site[matchIdx][iLoc]);
+                            newQty = FormatPmCell(site[matchIdx][iQty]);
+                            string figRef = "Figure " + Regex.Replace(Regex.Replace(refv, "^Figure\\s+", ""), "\\.csv$", "");
+                            string existing = site[matchIdx][iBook] ?? "";
+                            if (existing == "") site[matchIdx][iBook] = figRef;
+                            else if (!Regex.IsMatch(existing, Regex.Escape(figRef))) site[matchIdx][iBook] = existing + " | " + figRef;
+                        }
+                        else
+                        {
+                            int oemIdx = -1;
+                            if (part.Length > 0) { int foundOem; if (oemIndex.TryGetValue(part, out foundOem)) oemIdx = foundOem; }
+                            if (oemIdx >= 0)
+                            {
+                                string prev = site[oemIdx][iPartNsn] ?? "";
+                                if (stock == "NSL" || stock == "") site[oemIdx][iChg] = "No standard NSN";
+                                else { site[oemIdx][iChg] = prev; site[oemIdx][iPartNsn] = stock; }
+                                newLoc = FormatPmCell(site[oemIdx][iLoc]);
+                                newQty = FormatPmCell(site[oemIdx][iQty]);
+                                string figRef = "Figure " + Regex.Replace(Regex.Replace(refv, "^Figure\\s+", ""), "\\.csv$", "");
+                                string existing = site[oemIdx][iBook] ?? "";
+                                if (existing == "") site[oemIdx][iBook] = figRef;
+                                else if (!Regex.IsMatch(existing, Regex.Escape(figRef))) site[oemIdx][iBook] = existing + " | " + figRef;
+                            }
+                            else { newLoc = "Not Stocked Locally"; }
+                        }
+                    }
+                    else { newLoc = "Site data not available"; }
+
+                    // output row in the resolved header order
+                    string[] outRow = new string[headers.Count];
+                    for (int c = 0; c < headers.Count; c++)
+                    {
+                        string h = (headers[c] ?? "").Trim();
+                        if (string.Equals(h, "NO.", StringComparison.OrdinalIgnoreCase)) outRow[c] = ColAt(row, iNo);
+                        else if (string.Equals(h, "PART DESCRIPTION", StringComparison.OrdinalIgnoreCase)) outRow[c] = ColAt(row, iDesc);
+                        else if (string.Equals(h, "REF.", StringComparison.OrdinalIgnoreCase)) outRow[c] = refv;
+                        else if (string.Equals(h, "STOCK NO.", StringComparison.OrdinalIgnoreCase)) outRow[c] = stock;
+                        else if (string.Equals(h, "PART NO.", StringComparison.OrdinalIgnoreCase)) outRow[c] = part;
+                        else if (string.Equals(h, "CAGE", StringComparison.OrdinalIgnoreCase)) outRow[c] = cage;
+                        else if (string.Equals(h, "Location", StringComparison.OrdinalIgnoreCase)) outRow[c] = newLoc;
+                        else if (string.Equals(h, "QTY", StringComparison.OrdinalIgnoreCase)) outRow[c] = newQty;
+                        else outRow[c] = ColAt(row, c);
+                    }
+                    outRows.Add(outRow);
+                }
+            }
+
+            if (outHeaders == null) { outHeaders = new List<string>(PmHtmlTable.FigureHeaders); outHeaders.Add("Location"); outHeaders.Add("QTY"); }
+            string sectionFile = Path.Combine(combinedDir, "Section " + figNum + ".csv");
+            StringBuilder sb = new StringBuilder();
+            sb.Append(PmCsvFast.CsvLine(outHeaders.ToArray())).Append("\r\n");
+            foreach (string[] r in outRows) sb.Append(PmCsvFast.CsvLine(r)).Append("\r\n");
+            File.WriteAllText(sectionFile, sb.ToString(), new UTF8Encoding(false));
+            totalRows += outRows.Count;
+            result.Sections++;
+            secIdx++;
+        }
+
+        // ---- persist the updated site data ----
+        if (site != null)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append(PmCsvFast.CsvLine(siteHeaders.ToArray())).Append("\r\n");
+            foreach (string[] r in site) sb.Append(PmCsvFast.CsvLine(r)).Append("\r\n");
+            File.WriteAllText(siteCsvPath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        result.Rows = totalRows;
+        result.Seconds = (DateTime.Now - start).TotalSeconds;
+        return result;
+    }
+
+    private static int FigNum(string baseName)
+    {
+        Match m = Regex.Match(baseName ?? "", "Figure\\s+\\d+-(\\d+)");
+        int n = 0;
+        if (m.Success) int.TryParse(m.Groups[1].Value, out n);
+        return n;
+    }
+
+    private static string ColAt(string[] row, int idx)
+    {
+        if (row == null || idx < 0 || idx >= row.Length) return "";
+        return row[idx] ?? "";
+    }
+
+    private static int FindCol(List<string> headers, string name)
+    {
+        for (int i = 0; i < headers.Count; i++)
+        {
+            if (string.Equals((headers[i] ?? "").Trim().Trim('"').Trim(), name, StringComparison.OrdinalIgnoreCase)) return i;
+        }
+        return -1;
+    }
+
+    // Format-PmCellText equivalent for site values.
+    private static string FormatPmCell(string t)
+    {
+        if (t == null) return "";
+        t = Regex.Replace(t, "<[^>]*>", " ", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        int cut = t.IndexOf('<');
+        if (cut >= 0) t = t.Substring(0, cut);
+        t = Regex.Replace(t, "\\s+", " ");
+        return t.Trim();
     }
 }
 
@@ -3967,6 +4544,34 @@ function Get-PmBookSectionSheets {
     $files = @(Get-ChildItem -Path $dir -Filter 'Section *.csv' -File |
         Sort-Object -Property @{ Expression = { if ($_.BaseName -match '^Section (\d+)$') { [int]$Matches[1] } else { 9999 } } })
 
+    # C# fast path: read the section CSVs directly (same rows the database was
+    # built from, same display names).  Falls through to the DB / PowerShell
+    # paths below when the CSVs are missing or C# fails.
+    if ($files.Count -gt 0) {
+        try {
+            $namesFast = Get-PmBookSectionNames -BookName $BookName -BookDir $bookDir
+            $pathsFast = @(); $displaysFast = @()
+            foreach ($f in $files) {
+                $pathsFast += $f.FullName
+                $k = $f.BaseName
+                if ($namesFast.ContainsKey($k) -and $namesFast[$k]) { $displaysFast += "$k - $($namesFast[$k])" } else { $displaysFast += $k }
+            }
+            $boxesFast = [PmSheetBuilder]::ReadCsvFiles([string[]]$pathsFast, [string[]]$displaysFast)
+            if ($null -ne $boxesFast) {
+                $outFast = New-Object System.Collections.ArrayList
+                foreach ($b in $boxesFast) {
+                    [void]$outFast.Add([pscustomobject]@{
+                        Name    = "$($b.Name)"
+                        Headers = [string[]]$b.Headers
+                        Rows    = $b.Rows
+                        Empty   = [bool]$b.Empty
+                    })
+                }
+                if ($outFast.Count -gt 0) { return $outFast.ToArray() }
+            }
+        } catch { Write-Log "Get-PmBookSectionSheets: C# read failed — $($_.Exception.Message)" }
+    }
+
     # Pre-cross-referenced database first: one JSON per book already carries the
     # section display names AND the joined Location/QTY, so rendering needs no
     # CSV read and no parts-room lookup.
@@ -4514,6 +5119,13 @@ function Add-PmSheetTabs {
     param($Tabs, $Sheets, $StatusLabel, [int]$MaxRows = 20000, [scriptblock]$GridDecorator = $null)
 
     foreach ($sheet in @($Sheets)) {
+        # C# fast path: build the DataTable in one call (same column naming and
+        # row padding as the PowerShell loop below).
+        $truncated = $false
+        $dt = $null
+        try { $dt = [PmSheetBuilder]::ToDataTable($sheet.Headers, $sheet.Rows, $MaxRows, [ref]$truncated) } catch { $dt = $null }
+
+        if ($null -eq $dt) {
         $dt = New-Object System.Data.DataTable
         $used = @{}
         foreach ($h in @($sheet.Headers)) {
@@ -4542,6 +5154,7 @@ function Add-PmSheetTabs {
             }
             [void]$dt.Rows.Add($vals)
             $rowNo++
+        }
         }
 
         $grid = New-Object System.Windows.Forms.DataGridView
@@ -5954,11 +6567,33 @@ function Get-PmFigureTableRows {
         [string]$HtmlPath,
         [string]$HtmlContent = ''
     )
-    if ([string]::IsNullOrWhiteSpace($HtmlContent)) {
+    $contentGiven = -not [string]::IsNullOrWhiteSpace($HtmlContent)
+    if (-not $contentGiven) {
         if (-not (Test-Path $HtmlPath)) { throw "HTML file not found: $HtmlPath" }
         $HtmlContent = Get-Content -Path $HtmlPath -Raw -ErrorAction Stop
     }
     if ([string]::IsNullOrWhiteSpace($HtmlContent)) { throw "Empty HTML: $HtmlPath" }
+
+    # C# fast path: compiled parts-table parse (PmHtmlTable).  Same rows as the
+    # PowerShell regex path below; throws the same "Data table not found" for
+    # drawing-only pages.
+    try {
+        $box = if ($contentGiven) { [PmHtmlTable]::ParseFigureRowsBox($HtmlContent) } else { [PmHtmlTable]::ReadFigureRowsBox($HtmlPath) }
+        if ($null -eq $box) { throw "Data table not found in $HtmlPath" }
+        $csRows = $box.Rows
+        $csHeaders = @('NO.','PART DESCRIPTION','REF.','STOCK NO.','PART NO.','CAGE')
+        $csOut = New-Object System.Collections.ArrayList
+        foreach ($r in $csRows) {
+            $o = [ordered]@{}
+            for ($c = 0; $c -lt 6; $c++) { $o[$csHeaders[$c]] = "$($r[$c])" }
+            [void]$csOut.Add([pscustomobject]$o)
+        }
+        return $csOut
+    } catch {
+        if ($_.Exception.Message -like 'Data table not found*') { throw }
+        Write-Log "Get-PmFigureTableRows: C# parse failed for $HtmlPath — $($_.Exception.Message); using PowerShell parser"
+    }
+
     $tableHtml = Get-PmFigurePartsTableHtml -HtmlContent $HtmlContent -HtmlPath $HtmlPath
     if ($null -eq $tableHtml) { throw "Data table not found in $HtmlPath" }
     return (ConvertFrom-PmFigurePartsTableHtml -TableHtml $tableHtml -HtmlPath $HtmlPath)
@@ -6647,6 +7282,45 @@ function Export-PartsBookFigures {
 }
 
 function Merge-PartsBookSections {
+    # C# fast path (PmBookMerger): same behaviour as the PowerShell body in
+    # Merge-PartsBookSectionsLegacy (NSN then OEM first-match-wins indexes,
+    # site-row mutation, "Not Stocked Locally" markers, numeric ordering,
+    # Export-Csv-compatible quoting) — ~6x faster on the HTML parse + join.
+    param(
+        [string]$SourceDir,
+        [string]$SiteCsvPath,
+        [string]$PartsBookName,
+        $ProgressHandle = $null
+    )
+
+    if ($null -ne ('PmBookMerger' -as [type])) {
+        try {
+            $cb = $null
+            if ($null -ne $ProgressHandle) {
+                $h = $ProgressHandle
+                $bk = $PartsBookName
+                $sbk = {
+                    param($idx, $total, $msg)
+                    try {
+                        $pct = if ($total -gt 0) { ($idx / [double]$total) * 100 } else { 0 }
+                        Update-PartsBookProgress -Handle $h -Message $msg -Percent $pct -Book $bk
+                    } catch { }
+                }.GetNewClosure()
+                $cb = [System.Action[int,int,string]]$sbk
+            }
+            $res = [PmBookMerger]::Merge($SourceDir, $SiteCsvPath, $PartsBookName, $cb)
+            if ($res -and $res.CombinedDir) {
+                Write-Log ("Merge-PartsBookSections: {0} figure(s), {1} section(s), {2} row(s) in {3:N2}s (C#)" -f $res.Figures, $res.Sections, $res.Rows, $res.Seconds)
+                return $res.CombinedDir
+            }
+        } catch {
+            Write-Log "Merge-PartsBookSections: C# path failed — $($_.Exception.Message); falling back to PowerShell"
+        }
+    }
+    return (Merge-PartsBookSectionsLegacy -SourceDir $SourceDir -SiteCsvPath $SiteCsvPath -PartsBookName $PartsBookName -ProgressHandle $ProgressHandle)
+}
+
+function Merge-PartsBookSectionsLegacy {
     param(
         [string]$SourceDir,
         [string]$SiteCsvPath,
