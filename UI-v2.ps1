@@ -1921,13 +1921,24 @@ function New-Button {
     $button.Text = $text
     $button.Width = $Width
     $button.Height = $Height
-    $button.Margin = New-Object System.Windows.Forms.Padding(6)
+    $button.AutoSize = $false
+    # One uniform margin for every button: horizontal spacing only.  A vertical
+    # margin makes neighbouring buttons sit at different heights when some
+    # call sites override it and others don't (that was the misaligned-toolbar
+    # symptom).
+    $button.Margin = New-Object System.Windows.Forms.Padding(0, 0, 6, 0)
     $button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $button.FlatAppearance.BorderSize = 0
     $button.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Regular)
     $button.Cursor = [System.Windows.Forms.Cursors]::Hand
     $button.TextAlign = $TextAlign
-    $button.Padding = New-Object System.Windows.Forms.Padding(10, 0, 0, 0)
+    # Left-aligned buttons get a text inset; centred ones must have no padding
+    # so the caption is truly centred.
+    if ($TextAlign -eq [System.Drawing.ContentAlignment]::MiddleCenter) {
+        $button.Padding = New-Object System.Windows.Forms.Padding(0)
+    } else {
+        $button.Padding = New-Object System.Windows.Forms.Padding(10, 0, 0, 0)
+    }
     $button.UseVisualStyleBackColor = $false
 
     switch ($Style) {
@@ -1952,6 +1963,28 @@ function New-Button {
     if ($Tag -ne $null) { $button.Tag = $Tag }
     $button.Add_Click($action)
     return $button
+}
+
+# Helper: make every button in a toolbar panel line up (same height, gap and
+# centring).  Buttons built by New-Button already default to this, but call
+# sites that tweak widths/styles individually still drift — this normalises
+# them after the toolbar is populated.
+function Set-PmToolbarButtons {
+    param(
+        [System.Windows.Forms.Control]$Toolbar,
+        [int]$ButtonHeight = 28,
+        [int]$Gap = 6
+    )
+    if ($null -eq $Toolbar) { return }
+    foreach ($c in @($Toolbar.Controls)) {
+        if ($c -is [System.Windows.Forms.Button]) {
+            $c.AutoSize = $false
+            $c.Height = $ButtonHeight
+            $c.Margin = New-Object System.Windows.Forms.Padding(0, 0, $Gap, 0)
+            $c.Padding = New-Object System.Windows.Forms.Padding(0)
+            $c.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+        }
+    }
 }
 
 # Helper to apply a consistent ListView style
@@ -2779,6 +2812,7 @@ function Show-PmHtmlViewer {
 
     $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
     $toolbar.Controls.Add($btnClose)
+    Set-PmToolbarButtons -Toolbar $toolbar
 
     $wb.Add_Navigated({
         param($sender, $e)
@@ -2929,6 +2963,7 @@ function Show-PmSpreadsheetViewer {
 
     $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
     $toolbar.Controls.Add($btnClose)
+    Set-PmToolbarButtons -Toolbar $toolbar
 
     # ---- search / filter box -------------------------------------------
     $lblFind = New-Object System.Windows.Forms.Label
@@ -3359,6 +3394,7 @@ function Show-PmBookTableViewer {
 
     $btnClose = New-Button "Close" { try { $form.Close() } catch { } } -Style 'Secondary' -Width 90 -Height 28 -TextAlign MiddleCenter
     $toolbar.Controls.Add($btnClose)
+    Set-PmToolbarButtons -Toolbar $toolbar
 
     # ---- search / filter box -------------------------------------------
     $lblFind = New-Object System.Windows.Forms.Label
