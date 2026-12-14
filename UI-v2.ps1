@@ -18772,7 +18772,7 @@ function Setup-SearchTab {
     $labelAvailability.Height = 22
     $labelAvailability.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $labelAvailability.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
-    .Controls.Add($labelAvailability)
+    $availPanel.Controls.Add($labelAvailability)
     $script:lblAvailability = $labelAvailability
 
     $script:listViewAvailability = New-Object System.Windows.Forms.ListView
@@ -18803,7 +18803,7 @@ function Setup-SearchTab {
     $labelSameDayAvailability.Height = 22
     $labelSameDayAvailability.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $labelSameDayAvailability.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
-    .Controls.Add($labelSameDayAvailability)
+    $sameDayPanel.Controls.Add($labelSameDayAvailability)
     $script:lblSameDay = $labelSameDayAvailability
 
     $script:listViewSameDayAvailability = New-Object System.Windows.Forms.ListView
@@ -18834,7 +18834,7 @@ function Setup-SearchTab {
     $labelCrossRef.Height = 22
     $labelCrossRef.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $labelCrossRef.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
-    .Controls.Add($labelCrossRef)
+    $crossRefPanel.Controls.Add($labelCrossRef)
     $script:lblCrossRef = $labelCrossRef
 
     $script:listViewCrossRef = New-Object System.Windows.Forms.ListView
