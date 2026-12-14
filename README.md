@@ -16,6 +16,123 @@ The application is driven by a single script, `UI-Script.ps1`, plus a small on-d
 
 ---
 
+## Script internals — how `UI-v2.ps1` works on `main`
+
+Everything ships as **one PowerShell 5.1 script**, `UI-v2.ps1`. The older
+`UI-Script.ps1` / `UI-Script-v2.ps1` files are the previous generation (kept for
+reference), and `UI-Script-Dark.ps1` / `UI-Script-Postal.ps1` are the *same* script
+re-generated with a different build-time theme by `Build-ThemedScripts.ps1`.
+
+### Startup and the installation wizard
+
+```mermaid
+flowchart TD
+    A["powershell.exe -File UI-v2.ps1"] --> B["Add-Type: WinForms / Drawing / Excel<br/>Set-PmWebBrowserEmulation<br/>Initialize-PmErrorLogging"]
+    B --> C{"PartsMgmt/Config.json<br/>next to the script?"}
+    C -- "no" --> D["Show-InstallationWizard"]
+    D --> D1["New-InstallationTree<br/>(Parts Room, Parts Books, Work Tracking, Debug Dumps...)"]
+    D --> D2["Copy-DropdownTemplates<br/>(Sites / Machines / Causes / ... )"]
+    D --> D3["Write-DefaultConfigFile"]
+    D1 --> E
+    D2 --> E
+    D3 --> E
+    C -- "yes" --> E["Load Config.json"]
+    E --> F["Show-MainForm"]
+    F --> G["Job Log · PM Checklist · Weekly Worksheet ·<br/>Historian · Parts Books · Search · Settings"]
+    G --> H["Apply-UiTheme (build-time constant)"]
+```
+
+### Data pipelines (this branch: CSV pipeline)
+
+On `main` every download is converted to CSV once, then the merge joins the
+parts-room stock data into the book data. Excel workbooks are a *mirror* of the
+merged CSVs — the in-app viewers never need Excel.
+
+```mermaid
+flowchart LR
+    subgraph room["Parts room"]
+        R1["eMARS stockroom page<br/>(HTML)"] --> R2["Parse-HTMLToCSV"]
+        R2 --> R3["Parts Room/&lt;site&gt;.csv"]
+        R3 --> R4["Excel workbook (COM)"]
+        R5["Same Day pages (HTML)"] --> R6["Same Day Parts Room/&lt;site&gt;.csv"]
+    end
+    subgraph books["Parts books"]
+        B1["MTSC handbook tree"] --> B2["Volumes-to-URL.csv<br/>+ SectionNames.txt"]
+        B2 --> B3["Figure pages (HTML)"]
+        B3 --> B4["Convert-HtmlFigureToCsv"]
+        B4 --> B5["HTML and CSV Files/Figure x-y.csv"]
+    end
+    B5 --> M1["Merge-PartsBookSections"]
+    R3 --> M1
+    R6 --> M1
+    M1 --> M2["CombinedSections/Section N.csv<br/>(Location + QTY already joined)"]
+    M2 --> M3["New-PartsBookExcel (.xlsx mirror)"]
+    M2 --> V1["In-app book view (Show-PmBookTableViewer)"]
+    B3 --> V2["In-app figure view (Show-PmHtmlViewer)"]
+```
+
+### Opening a figure from a book row
+
+```mermaid
+flowchart TD
+    A["Book grid: click a REF. cell"] --> B["Find-PmBookFigureHtml<br/>(HTML and CSV Files/Figure x-y.html)"]
+    B --> C["New-PmFigureHighlightHtml<br/>zoom bar + clickable numbers + stock columns"]
+    C --> D["temp copy<br/>%TEMP%\PartsMgmt_FigViews\Figure x-y-*.html"]
+    D --> E["Show-PmHtmlViewer<br/>(embedded WebBrowser)"]
+    E --> F["Click a number in the drawing<br/>-> matching NO. row highlights"]
+    E --> G["Ctrl+wheel / + - buttons<br/>-> SVG zoom"]
+    E --> H["Click 'See Figure 18-7'<br/>-> opens that figure in-app"]
+```
+
+### Parts rooms: download to stock data
+
+```mermaid
+flowchart TD
+    A["Actions → Update Parts Room"] --> B["Site picker (Dropdown CSVs/Sites.csv)"]
+    B --> C["Invoke-PmHttpGet stockroom page"]
+    C --> D["Parse-HTMLToCSV<br/>(cell text cleaned per row)"]
+    D --> E["Parts Room/&lt;site&gt;.csv"]
+    E --> F["Create-ExcelFromCsv -> .xlsx"]
+    G["Actions → Update Files"] --> H["Also refreshes Same Day Parts Room CSVs"]
+```
+
+### Work tracking and the Historian
+
+```mermaid
+flowchart LR
+    A["Job log / breaks / PM checklist / worksheet"] --> B["Send-*ToHistorian<br/>Set-HistorianEventLww (append + last-write-wins)"]
+    B --> C["Work Tracking/Historian.jsonl"]
+    C --> D["Historian tab:<br/>kind + machine + text filters"]
+    D --> E["View event / Generate report<br/>/ Open related figure (branch feature)"]
+```
+
+### Search tab (this branch)
+
+```mermaid
+flowchart TD
+    A["NSN · OEM · Description<br/>Book · Section"] --> B["Search button"]
+    B --> C["Search-Parts<br/>(PmPartMatcher: digits + * for NSN,<br/>normalized OEM, token-AND description)"]
+    C --> D["Availability list<br/>(local parts room)"]
+    C --> E["Same Day list"]
+    C --> F["Cross Reference list<br/>(populated only when Book + Section are chosen)"]
+    F --> G["Open Figures"]
+```
+
+### Where the code lives (function groups)
+
+| Group | Representative functions | Purpose |
+|---|---|---|
+| Bootstrap & config | `Show-InstallationWizard`, `New-InstallationTree`, `Write-DefaultConfigFile`, `Save-PmConfig` | first-run setup, config IO |
+| Diagnostics | `Write-Log`, `Flush-PmLog`, `Write-PmDiagnostics`, `Save-DebugHtml` | UI.log, debug dumps |
+| Parts room | `Update-PartsRoom`, `Parse-HTMLToCSV`, `New-SitesCsv`, `Get-PmSitesCsv` | download + normalise stock data |
+| Parts books | `ConvertFrom-PartsBookTree`, `Export-PartsBookFigures`, `Convert-HtmlFigureToCsv`, `Merge-PartsBookSections`, `New-PartsBookExcel` | tree, figures, merge, Excel |
+| Viewers | `Show-PmBookTableViewer`, `Show-PmSpreadsheetViewer`, `Show-PmHtmlViewer`, `Open-PmBookFigure` | in-app viewing (no Excel/browser needed) |
+| Search | `Search-Parts`, `Search-CrossReferenceData` | availability + cross reference |
+| Work tracking | `Get-Jobs`/`Save-Jobs`, `PmTimer`, worksheet + PM functions | jobs, timers, PM, worksheets |
+| Historian | `Send-*ToHistorian`, `Get-HistorianEvents`, `Set-HistorianEventLww` | append-only event log |
+| Sessions | `PmTimer`, `Get-PmSession`, `Get-PmSessionPath` | break/session tracking |
+
+
 ## Requirements
 
 - **Windows** with PowerShell (Windows PowerShell 5.1 or PowerShell 7)
@@ -416,6 +533,33 @@ The following buttons display an informational dialog and do nothing else:
 - **Check the log first** — `UI.log` in the script directory records every action, warning, and error.
 
 ---
+
+## Branches in this repository
+
+| Branch | State | What it is |
+|---|---|---|
+| `main` | **shipped** | The CSV-pipeline product documented by this README. Safe to deploy. |
+| `feature/html-source-backend` | **preview** | Treats the downloaded handbook HTML as the data source, removes per-figure CSV conversion and stores one pre-cross-referenced `BookData.json` per book. It also flattens the Search tab (cross-reference across all books, where-used, out-of-stock visibility) and adds a Historian "Open related figure" action. See the README on that branch for its diagrams and the differences table. |
+
+All other historical branches (`AUTOMATIC_PM_IMPORT`, `All-In-UI-Script`,
+`Automatic-Network-Solutions`, `UI-Improvement`) were removed — their work is
+either merged into `main` or superseded.
+
+### Switching between branches
+
+```powershell
+# shipped build
+git checkout main
+
+# preview build (HTML-as-source backend)
+git checkout feature/html-source-backend
+```
+
+The script file name is the same on both branches (`UI-v2.ps1`); the branch
+decides which pipeline it runs. Data written by the preview branch is additive
+(`BookData.json` files, figure pages carrying a newer embedded view block); the
+`main` build ignores those extras, so you can switch back at any time.
+
 
 ## Related Documents
 
