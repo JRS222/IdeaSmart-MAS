@@ -2004,15 +2004,8 @@ function New-PmFigureHighlightHtml {
     # $Stock = objects { no; loc; qty } for the LOCATION and QTY columns.
     param([string]$RawHtml, $Items, $Stock)
 
-    $itemJson = (@($Items) | ForEach-Object {
-        '"' + ([string]$_).Replace('"', '\"') + '"'
-    }) -join ','
-
-    $stockJson = (@($Stock) | Where-Object { $_ -and "$($_.no)" } | ForEach-Object {
-        '{"no":"' + ([string]$_.no).Replace('\', '\\').Replace('"', '\"') +
-        '","loc":"' + ([string]$_.loc).Replace('\', '\\').Replace('"', '\"') +
-        '","qty":"' + ([string]$_.qty).Replace('\', '\\').Replace('"', '\"') + '"}'
-    }) -join ','
+    $itemJson = ConvertTo-PmJsStringArray $Items
+    $stockJson = ConvertTo-PmStockJson $Stock
 
     $inject = @'
 <style>
@@ -2026,8 +2019,8 @@ tr.pm-highlight-row, tr.pm-highlight-row td { background-color: #fff3b0 !importa
 text.pm-num { cursor: pointer; }
 text.pm-num:hover { fill: #c0392b !important; }
 a.pm-figlink { color: #0066cc; text-decoration: underline; cursor: pointer; }
-/* ---- uniform styling for the parts table (the page's own markup varies) ---- */
-table.pm-parts-table { border-collapse: collapse !important; width: auto !important; margin: 0 !important; }
+/* ---- one coherent look for the parts table (page markup is inconsistent) ---- */
+table.pm-parts-table { border-collapse: collapse !important; }
 table.pm-parts-table td, table.pm-parts-table th {
   border: 1px solid #c3ccd8 !important;
   padding: 3px 7px !important;
@@ -2036,29 +2029,22 @@ table.pm-parts-table td, table.pm-parts-table th {
   color: #1f2933 !important;
   background: #ffffff !important;
   vertical-align: middle !important;
-  text-align: left !important;
   line-height: 1.25 !important;
 }
-table.pm-parts-table th { background: #e7edf5 !important; font-weight: 600 !important; text-align: center !important; }
-table.pm-parts-table td.pm-head, table.pm-parts-table th.pm-head {
+table.pm-parts-table tr.pm-head-row td, table.pm-parts-table tr.pm-head-row th {
   background: #e7edf5 !important; font-weight: 600 !important; text-align: center !important;
 }
-table.pm-parts-table td.pm-loc, table.pm-parts-table th.pm-loc,
-table.pm-parts-table td.pm-qty, table.pm-parts-table th.pm-qty {
-  background: inherit !important; white-space: nowrap !important;
-}
-table.pm-parts-table td.pm-qty { text-align: center !important; }
+table.pm-parts-table td.pm-qty, table.pm-parts-table th.pm-qty { text-align: center !important; }
+table.pm-parts-table td.pm-loc, table.pm-parts-table th.pm-loc { white-space: nowrap !important; }
 table.pm-parts-table td:first-child { text-align: center !important; }
-/* row highlight must win over the per-cell background rules above */
+/* the row highlight must win over the per-cell rules above */
 table.pm-parts-table tr.pm-highlight-row td, table.pm-parts-table tr.pm-highlight-row th,
-table.pm-parts-table tr.pm-highlight-row td.pm-loc, table.pm-parts-table tr.pm-highlight-row td.pm-qty,
 tr.pm-highlight-row td { background-color: #fff3b0 !important; }
 </style>
 <script>
 (function () {
-    var initial = [__PM_INITIAL_ITEMS__];
-
     function norm(s) { return (s || '').replace(/\u00a0/g, ' ').replace(/^\s+|\s+$/g, ''); }
+    function esc(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
     // Highlights the parts-table row whose NO. cell matches n.
     function highlightNumber(n, scroll) {
@@ -2078,7 +2064,10 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
         return found;
     }
 
-    for (var k = 0; k < initial.length; k++) { highlightNumber(initial[k], false); }
+    function applyHighlight(items) {
+        if (!items || !items.length) { return; }
+        for (var k = 0; k < items.length; k++) { highlightNumber(items[k], false); }
+    }
 
     // ---- zoom (scales the SVG drawing; the table stays at 100%) ----
     // The figure SVGs are usually width="100%" height="100%", so scale by
@@ -2161,54 +2150,91 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
         }
     }
     // ---- local stock: LOCATION + QTY columns from the merged section data ----
-    var stock = [__PM_STOCK__];
-    function esc(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
-    if (stock && stock.length) {
+    // Cells are CLONED from the page's own cells so the new columns look native
+    // (same classes/attributes), and colspan rows (title / description lines)
+    // are widened so the header row spans the two extra columns too.
+    function closestTable(el) {
+        var p = el;
+        while (p && (p.tagName || '').toLowerCase() !== 'table') { p = p.parentNode; }
+        return p;
+    }
+
+    function rowSpanTotal(tr) {
+        var n = 0;
+        for (var i = 0; i < tr.cells.length; i++) { n += (tr.cells[i].colSpan || 1); }
+        return n;
+    }
+
+    function cloneCell(tr, text, cls) {
+        var last = (tr.cells && tr.cells.length) ? tr.cells[tr.cells.length - 1] : null;
+        var cell = last ? last.cloneNode(false) : document.createElement('td');
+        try { cell.colSpan = 1; } catch (e0) { }
+        try { cell.rowSpan = 1; } catch (e1) { }
+        if (cls) { cell.className = (((cell.className || '') + ' ' + cls)).replace(/^\s+/, ''); }
+        cell.innerHTML = esc(text || '');
+        tr.appendChild(cell);
+        return cell;
+    }
+
+    function applyStockData(stock) {
+        if (!stock || !stock.length) { return; }
         var locMap = {}, qtyMap = {};
         for (var li = 0; li < stock.length; li++) {
             locMap[stock[li].no] = stock[li].loc;
             qtyMap[stock[li].no] = stock[li].qty;
         }
-        var allRows = document.getElementsByTagName('tr');
-        var partsTable = null;
-        for (var ri = 0; ri < allRows.length; ri++) {
-            var cells = allRows[ri].cells;
-            if (!cells || !cells.length) { continue; }
-            var firstTxt = norm(cells[0].innerText || cells[0].textContent || '');
-            var isData = /^[0-9]{1,4}$/.test(firstTxt);
-            var isHead = false;
-            if (!isData) {
-                for (var ci = 0; ci < cells.length; ci++) {
-                    var ct = norm(cells[ci].innerText || cells[ci].textContent || '');
-                    if (ct === 'NO.' || ct === 'NO') { isHead = true; break; }
+
+        var rows = document.getElementsByTagName('tr'), headerRow = null, partsTable = null;
+        for (var ri = 0; ri < rows.length && !headerRow; ri++) {
+            var cs = rows[ri].cells;
+            if (!cs || !cs.length) { continue; }
+            for (var ci = 0; ci < cs.length; ci++) {
+                if (norm(cs[ci].innerText || cs[ci].textContent || '') === 'NO.') {
+                    headerRow = rows[ri]; partsTable = closestTable(rows[ri]); break;
                 }
             }
-            if (!isData && !isHead) { continue; }
-            // remember the parts table so the uniform style can be scoped to it
-            if (!partsTable) {
-                var pnode = allRows[ri].parentNode;
-                while (pnode && (pnode.tagName || '').toLowerCase() !== 'table') { pnode = pnode.parentNode; }
-                partsTable = pnode;
-            }
-            if (allRows[ri].getAttribute('data-pm-loc') === '1') { continue; }
-            allRows[ri].setAttribute('data-pm-loc', '1');
-            var tag = (cells[0].tagName || '').toLowerCase() === 'th' ? 'th' : 'td';
-            var locEl = document.createElement(tag);
-            locEl.className = isHead ? 'pm-loc pm-head' : 'pm-loc';
-            locEl.innerHTML = isHead ? 'LOCATION' : esc(locMap[firstTxt] || '');
-            allRows[ri].appendChild(locEl);
-            var qtyEl = document.createElement(tag);
-            qtyEl.className = isHead ? 'pm-qty pm-head' : 'pm-qty';
-            qtyEl.innerHTML = isHead ? 'QTY' : esc(qtyMap[firstTxt] || '');
-            allRows[ri].appendChild(qtyEl);
         }
-        if (partsTable) {
-            partsTable.className = ((partsTable.className || '') + ' pm-parts-table').replace(/^\s+/, '');
+        if (!partsTable || !headerRow) { return; }
+        partsTable.className = (((partsTable.className || '') + ' pm-parts-table')).replace(/^\s+/, '');
+        headerRow.className = (((headerRow.className || '') + ' pm-head-row')).replace(/^\s+/, '');
+        if (partsTable.getAttribute('data-pm-stock') === '1') { return; }
+        partsTable.setAttribute('data-pm-stock', '1');
+
+        var originalCols = originalColsOf(partsTable, headerRow);
+        cloneCell(headerRow, 'LOCATION', 'pm-loc');
+        cloneCell(headerRow, 'QTY', 'pm-qty');
+
+        var trs = partsTable.getElementsByTagName('tr');
+        for (var k = 0; k < trs.length; k++) {
+            var tr = trs[k];
+            if (tr === headerRow) { continue; }
+            var cells = tr.cells;
+            if (!cells || !cells.length) { continue; }
+            var total = rowSpanTotal(tr);
+            // The table title row: a single cell spanning the whole table.
+            if (cells.length === 1 && total >= originalCols) {
+                cells[0].colSpan = total + 2;
+                continue;
+            }
+            var no = norm(cells[0].innerText || cells[0].textContent || '');
+            var isData = /^[0-9]{1,4}$/.test(no);
+            var fill = Math.max(0, originalCols - total);
+            for (var f = 0; f < fill; f++) { cloneCell(tr, '', ''); }
+            cloneCell(tr, isData ? (locMap[no] || '') : '', 'pm-loc');
+            cloneCell(tr, isData ? (qtyMap[no] || '') : '', 'pm-qty');
         }
     }
 
+    var __pmOrigCols = 0;
+    function originalColsOf(table, headerRow) {
+        if (__pmOrigCols) { return __pmOrigCols; }
+        __pmOrigCols = headerRow.cells.length;
+        return __pmOrigCols;
+    }
+
+
     // ---- figure-to-figure links inside the parts table ----
-    (function () {
+    function linkifyFigureRefs() {
         var re = /((?:see\s+)?figure\s*([0-9]+)\s*-\s*([0-9]+))/gi;
         var tds = document.getElementsByTagName('td');
         for (var i = 0; i < tds.length; i++) {
@@ -2232,7 +2258,17 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
             html += esc(txt.substring(last));
             c.innerHTML = html;
         }
-    })();
+    }
+
+    // ---- dynamic entry point (the host calls this after the page loads) ----
+    window.pmApply = function (items, stock) {
+        try { applyHighlight(items); } catch (eA) { }
+        try { applyStockData(stock); } catch (eB) { }
+        try { linkifyFigureRefs(); } catch (eC) { }
+        return true;
+    };
+    // Legacy inline call (pages injected at view time): items/stock literals.
+    window.pmApply([__PM_INITIAL_ITEMS__], [__PM_STOCK__]);
 })();
 </script>
 '@
@@ -2244,6 +2280,105 @@ tr.pm-highlight-row td { background-color: #fff3b0 !important; }
         return ([regex]::Replace($RawHtml, '(?i)</body>', "$inject`r`n</body>", 1))
     }
     return ($RawHtml + "`r`n" + $inject)
+}
+
+function ConvertTo-PmJsStringArray {
+    # Item numbers -> JS array literal of strings.
+    param($Items)
+    return (@($Items) | ForEach-Object { '"' + ([string]$_).Replace('"', '\"') + '"' }) -join ','
+}
+
+function ConvertTo-PmStockJson {
+    # Stock objects { no; loc; qty } -> JS array literal.
+    param($Stock)
+    return (@($Stock) | Where-Object { $_ -and "$($_.no)" } | ForEach-Object {
+        '{"no":"' + ([string]$_.no).Replace('\', '\\').Replace('"', '\"') +
+        '","loc":"' + ([string]$_.loc).Replace('\', '\\').Replace('"', '\"') +
+        '","qty":"' + ([string]$_.qty).Replace('\', '\\').Replace('"', '\"') + '"}'
+    }) -join ','
+}
+
+function Test-PmFigureHtmlProcessed {
+    # True when a figure page already carries the static figure-view block
+    # (i.e. it went through Optimize-PmFigureHtmlFile at download time).
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return $false }
+    try {
+        $len = (Get-Item $Path).Length
+        if ($len -le 0) { return $false }
+        $tailLen = [int][Math]::Min(4096, $len)
+        $buffer = New-Object byte[] $tailLen
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            [void]$fs.Seek(-$tailLen, [System.IO.SeekOrigin]::End)
+            [void]$fs.Read($buffer, 0, $tailLen)
+        } finally { $fs.Dispose() }
+        $tail = [System.Text.Encoding]::ASCII.GetString($buffer)
+        return ($tail -match 'pm-figure-view:2')
+    } catch {
+        return $false
+    }
+}
+
+function Optimize-PmFigureHtmlFile {
+    # ONE-TIME build-time processing of a downloaded figure page:
+    #   1. remove the legacy "charset=iso-8859-1" meta tag (the pages are UTF-8),
+    #   2. normalise the file to UTF-8 WITH BOM,
+    #   3. embed the static figure-view block once (zoom bar, clickable item
+    #      numbers, figure links, stock-column helpers).
+    # Opening a processed figure is then just loading the file plus ONE small
+    # JS call (window.pmApply) — no per-open copy or page rebuilding.
+    param([string]$Path, [switch]$Force)
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return 'missing' }
+    if (-not $Force -and (Test-PmFigureHtmlProcessed -Path $Path)) { return 'skipped' }
+
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -eq 0) { return 'empty' }
+        $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        if ($hasBom) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+        } else {
+            try {
+                $strict = New-Object System.Text.UTF8Encoding($false, $true)
+                $text = $strict.GetString($bytes)
+            } catch {
+                $text = [System.Text.Encoding]::GetEncoding(1252).GetString($bytes)
+            }
+        }
+        $text = [regex]::Replace($text, '(?is)<meta\s+[^>]*charset\s*=\s*"?\s*(?:iso-8859-1|latin-?1|windows-1252)\s*"?[^>]*>', '')
+        $block = New-PmFigureHighlightHtml -RawHtml '' -Items @() -Stock @()
+        # marker goes AFTER the block so the cheap tail check can see it
+        if ($text -match '(?is)</body>') {
+            $text = [regex]::Replace($text, '(?is)</body>', "$block`r`n<!-- pm-figure-view:2 -->`r`n</body>", 1)
+        } else {
+            $text = $text + "`r`n" + $block + "`r`n<!-- pm-figure-view:2 -->"
+        }
+        [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding($true)))
+        return 'processed'
+    } catch {
+        Write-Log "Optimize-PmFigureHtmlFile: failed for '$Path' — $($_.Exception.Message)"
+        return 'failed'
+    }
+}
+
+function Optimize-PmFigureFolder {
+    # Process every figure HTML in a book's "HTML and CSV Files" folder.
+    param([string]$BookDir, [switch]$Force)
+
+    $result = [pscustomobject]@{ Processed = 0; Skipped = 0; Failed = 0 }
+    if ([string]::IsNullOrWhiteSpace($BookDir)) { return $result }
+    $htmlDir = Join-Path $BookDir 'HTML and CSV Files'
+    if (-not (Test-Path $htmlDir)) { return $result }
+    foreach ($f in @(Get-ChildItem -Path $htmlDir -Filter '*.html' -File -ErrorAction SilentlyContinue)) {
+        $state = Optimize-PmFigureHtmlFile -Path $f.FullName -Force:$Force
+        if ($state -eq 'processed') { $result.Processed++ }
+        elseif ($state -eq 'skipped') { $result.Skipped++ }
+        elseif ($state -eq 'failed') { $result.Failed++ }
+    }
+    Write-Log "Optimize-PmFigureFolder: '$BookDir' processed=$($result.Processed) skipped=$($result.Skipped) failed=$($result.Failed)"
+    return $result
 }
 
 function Find-PmBookFigureHtml {
@@ -2450,12 +2585,6 @@ function Open-PmBookFigure {
         $figTitle = Get-PmFigureTitle -BookDir $BookDir -FigureRef $FigureRef
         $winTitle = if ($figTitle) { "Figure $figNo - $figTitle — $BookName" } else { "Figure $figNo — $BookName" }
 
-        # Render through a patched temp copy: it adds the zoom toolbar, the
-        # clickable SVG item numbers, the LOCATION/QTY columns and the
-        # figure-to-figure links (and the initial row highlight when -No is
-        # supplied).  The copy keeps the UTF-8 BOM.
-        $tmpPath = New-PmFigureViewHtml -BookDir $BookDir -BookName $BookName -FigureRef $FigureRef -No $No -HtmlPath $htmlPath
-        if (-not $tmpPath) { throw "could not build the figure view for '$FigureRef'" }
         # Figure-to-figure links inside the page open in-app (same book).
         $nav = {
             param($figNo)
@@ -2465,6 +2594,31 @@ function Open-PmBookFigure {
                 Write-Log "Open-PmBookFigure: follow-up figure $figNo failed — $($_.Exception.Message)"
             }
         }.GetNewClosure()
+
+        # PROCESSED page (Optimize-PmFigureHtmlFile ran at download time):
+        # load the file directly and hand the dynamic data (row highlight +
+        # LOCATION/QTY) to the page's own window.pmApply — no per-open copy.
+        if (Test-PmFigureHtmlProcessed -Path $htmlPath) {
+            $itemsJson = ConvertTo-PmJsStringArray $No
+            $stockInfo = @(Get-PmFigureStockInfo -BookDir $BookDir -BookName $BookName -FigureRef $FigureRef)
+            $stockJson = ConvertTo-PmStockJson $stockInfo
+            $jsCall = "if (window.pmApply) { window.pmApply([$itemsJson], [$stockJson]); }"
+            $afterLoad = {
+                param($browser)
+                try {
+                    if ($browser -and $browser.Document -and $browser.Document.DomDocument) {
+                        $browser.Document.DomDocument.parentWindow.execScript($jsCall, 'javascript')
+                    }
+                } catch {
+                    Write-Log "Open-PmBookFigure: pmApply failed — $($_.Exception.Message)"
+                }
+            }.GetNewClosure()
+            return (Show-PmHtmlViewer -Title $winTitle -Path $htmlPath -FigureNavigator $nav -AfterLoad $afterLoad)
+        }
+
+        # Legacy (unprocessed) page: patched temp copy with everything inlined.
+        $tmpPath = New-PmFigureViewHtml -BookDir $BookDir -BookName $BookName -FigureRef $FigureRef -No $No -HtmlPath $htmlPath
+        if (-not $tmpPath) { throw "could not build the figure view for '$FigureRef'" }
         return (Show-PmHtmlViewer -Title $winTitle -Path $tmpPath -FigureNavigator $nav)
     } catch {
         Write-Log "Open-PmBookFigure failed: $($_.Exception.GetType().Name): $($_.Exception.Message)"
@@ -2501,11 +2655,14 @@ function Show-PmHtmlViewer {
     # -FigureNavigator is an optional scriptblock invoked with "18-7" when the
     # page requests a figure link (href="pmfig:18-7"), letting the figure view
     # open another figure in-app instead of navigating away.
+    # -AfterLoad runs once the document has loaded (used to hand dynamic data
+    # to a processed figure page via its window.pmApply helper).
     param(
         [Parameter(Mandatory)][string]$Title,
         [string]$Path = '',
         [string]$Html = '',
-        [scriptblock]$FigureNavigator = $null
+        [scriptblock]$FigureNavigator = $null,
+        [scriptblock]$AfterLoad = $null
     )
 
     if ([string]::IsNullOrWhiteSpace($Path) -and [string]::IsNullOrWhiteSpace($Html)) {
@@ -2599,9 +2756,13 @@ function Show-PmHtmlViewer {
         $btnFwd.Enabled  = $sender.CanGoForward
         $status.Text = "$($sender.Url)"
     }.GetNewClosure())
+    $afterLoadHandler = $AfterLoad
     $wb.Add_DocumentCompleted({
         param($sender, $e)
         $status.Text = "$($sender.Url)  —  ready"
+        if ($null -ne $afterLoadHandler) {
+            try { & $afterLoadHandler $sender } catch { Write-Log "Show-PmHtmlViewer: AfterLoad failed — $($_.Exception.Message)" }
+        }
     }.GetNewClosure())
 
     if ($null -ne $FigureNavigator) {
@@ -3119,6 +3280,7 @@ function Show-PmBookTableViewer {
                 foreach ($fh in @(Get-ChildItem $hdir -Filter '*.html' -File)) {
                     $csv = [System.IO.Path]::ChangeExtension($fh.FullName, '.csv')
                     try {
+                        Optimize-PmFigureHtmlFile -Path $fh.FullName | Out-Null
                         Convert-HtmlFigureToCsv -HtmlPath $fh.FullName -CsvPath $csv | Out-Null
                         $converted++
                     } catch {
@@ -5080,6 +5242,9 @@ function Export-PartsBookFigures {
             $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30
             if ($resp.StatusCode -eq 200) {
                 Set-Content -Path $htmlPath -Value $resp.Content -Encoding UTF8
+                # Build-time processing (encoding + static view block) so
+                # opening the figure later costs no page rebuilding.
+                Optimize-PmFigureHtmlFile -Path $htmlPath | Out-Null
                 Convert-HtmlFigureToCsv -HtmlPath $htmlPath | Out-Null
             }
         } catch {
