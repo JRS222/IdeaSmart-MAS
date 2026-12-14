@@ -1995,17 +1995,28 @@ function New-PmFigureHighlightHtml {
     #   - initial row highlight (item numbers opened from a book row);
     #   - a zoom toolbar (+ / - / Reset, Ctrl+wheel) that scales the drawing;
     #   - clickable item numbers inside the SVG: clicking one highlights the
-    #     matching row in the figure's parts table (NO. column).
+    #     matching row in the figure's parts table (NO. column);
+    #   - a LOCATION column filled from the merged section data (local stock);
+    #   - figure-to-figure links: a reference like "See Figure 18-7" inside the
+    #     parts table opens that figure in the app (href="pmfig:18-7" is
+    #     intercepted by the viewer's Navigating handler).
     # $Items = item numbers to highlight on load (may be empty).
-    param([string]$RawHtml, $Items)
+    # $Stock = objects { no; loc; qty } for the LOCATION and QTY columns.
+    param([string]$RawHtml, $Items, $Stock)
 
     $itemJson = (@($Items) | ForEach-Object {
         '"' + ([string]$_).Replace('"', '\"') + '"'
     }) -join ','
 
+    $stockJson = (@($Stock) | Where-Object { $_ -and "$($_.no)" } | ForEach-Object {
+        '{"no":"' + ([string]$_.no).Replace('\', '\\').Replace('"', '\"') +
+        '","loc":"' + ([string]$_.loc).Replace('\', '\\').Replace('"', '\"') +
+        '","qty":"' + ([string]$_.qty).Replace('\', '\\').Replace('"', '\"') + '"}'
+    }) -join ','
+
     $inject = @'
 <style>
-tr.pm-highlight-row, tr.pm-highlight-row td { background-color: #ffff99 !important; }
+tr.pm-highlight-row, tr.pm-highlight-row td { background-color: #fff3b0 !important; }
 #pmZoomBar { position: fixed; top: 6px; right: 10px; z-index: 99999;
   font-family: "Segoe UI", Arial, sans-serif; font-size: 12px;
   background: #f2f5f8; border: 1px solid #b8c2cc; border-radius: 4px;
@@ -2014,6 +2025,34 @@ tr.pm-highlight-row, tr.pm-highlight-row td { background-color: #ffff99 !importa
 #pmZoomBar span { margin-left: 6px; color: #333; }
 text.pm-num { cursor: pointer; }
 text.pm-num:hover { fill: #c0392b !important; }
+a.pm-figlink { color: #0066cc; text-decoration: underline; cursor: pointer; }
+/* ---- uniform styling for the parts table (the page's own markup varies) ---- */
+table.pm-parts-table { border-collapse: collapse !important; width: auto !important; margin: 0 !important; }
+table.pm-parts-table td, table.pm-parts-table th {
+  border: 1px solid #c3ccd8 !important;
+  padding: 3px 7px !important;
+  font-family: "Segoe UI", Arial, sans-serif !important;
+  font-size: 12px !important;
+  color: #1f2933 !important;
+  background: #ffffff !important;
+  vertical-align: middle !important;
+  text-align: left !important;
+  line-height: 1.25 !important;
+}
+table.pm-parts-table th { background: #e7edf5 !important; font-weight: 600 !important; text-align: center !important; }
+table.pm-parts-table td.pm-head, table.pm-parts-table th.pm-head {
+  background: #e7edf5 !important; font-weight: 600 !important; text-align: center !important;
+}
+table.pm-parts-table td.pm-loc, table.pm-parts-table th.pm-loc,
+table.pm-parts-table td.pm-qty, table.pm-parts-table th.pm-qty {
+  background: inherit !important; white-space: nowrap !important;
+}
+table.pm-parts-table td.pm-qty { text-align: center !important; }
+table.pm-parts-table td:first-child { text-align: center !important; }
+/* row highlight must win over the per-cell background rules above */
+table.pm-parts-table tr.pm-highlight-row td, table.pm-parts-table tr.pm-highlight-row th,
+table.pm-parts-table tr.pm-highlight-row td.pm-loc, table.pm-parts-table tr.pm-highlight-row td.pm-qty,
+tr.pm-highlight-row td { background-color: #fff3b0 !important; }
 </style>
 <script>
 (function () {
@@ -2121,11 +2160,85 @@ text.pm-num:hover { fill: #c0392b !important; }
             };
         }
     }
+    // ---- local stock: LOCATION + QTY columns from the merged section data ----
+    var stock = [__PM_STOCK__];
+    function esc(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+    if (stock && stock.length) {
+        var locMap = {}, qtyMap = {};
+        for (var li = 0; li < stock.length; li++) {
+            locMap[stock[li].no] = stock[li].loc;
+            qtyMap[stock[li].no] = stock[li].qty;
+        }
+        var allRows = document.getElementsByTagName('tr');
+        var partsTable = null;
+        for (var ri = 0; ri < allRows.length; ri++) {
+            var cells = allRows[ri].cells;
+            if (!cells || !cells.length) { continue; }
+            var firstTxt = norm(cells[0].innerText || cells[0].textContent || '');
+            var isData = /^[0-9]{1,4}$/.test(firstTxt);
+            var isHead = false;
+            if (!isData) {
+                for (var ci = 0; ci < cells.length; ci++) {
+                    var ct = norm(cells[ci].innerText || cells[ci].textContent || '');
+                    if (ct === 'NO.' || ct === 'NO') { isHead = true; break; }
+                }
+            }
+            if (!isData && !isHead) { continue; }
+            // remember the parts table so the uniform style can be scoped to it
+            if (!partsTable) {
+                var pnode = allRows[ri].parentNode;
+                while (pnode && (pnode.tagName || '').toLowerCase() !== 'table') { pnode = pnode.parentNode; }
+                partsTable = pnode;
+            }
+            if (allRows[ri].getAttribute('data-pm-loc') === '1') { continue; }
+            allRows[ri].setAttribute('data-pm-loc', '1');
+            var tag = (cells[0].tagName || '').toLowerCase() === 'th' ? 'th' : 'td';
+            var locEl = document.createElement(tag);
+            locEl.className = isHead ? 'pm-loc pm-head' : 'pm-loc';
+            locEl.innerHTML = isHead ? 'LOCATION' : esc(locMap[firstTxt] || '');
+            allRows[ri].appendChild(locEl);
+            var qtyEl = document.createElement(tag);
+            qtyEl.className = isHead ? 'pm-qty pm-head' : 'pm-qty';
+            qtyEl.innerHTML = isHead ? 'QTY' : esc(qtyMap[firstTxt] || '');
+            allRows[ri].appendChild(qtyEl);
+        }
+        if (partsTable) {
+            partsTable.className = ((partsTable.className || '') + ' pm-parts-table').replace(/^\s+/, '');
+        }
+    }
+
+    // ---- figure-to-figure links inside the parts table ----
+    (function () {
+        var re = /((?:see\s+)?figure\s*([0-9]+)\s*-\s*([0-9]+))/gi;
+        var tds = document.getElementsByTagName('td');
+        for (var i = 0; i < tds.length; i++) {
+            var c = tds[i];
+            var cl = (c.className || '') + '';
+            if (cl.indexOf('pm-loc') >= 0 || cl.indexOf('pm-qty') >= 0) { continue; }
+            if (c.getElementsByTagName('a').length > 0) { continue; }
+            if (c.getElementsByTagName('*').length > 0) { continue; }
+            var txt = norm(c.textContent || c.innerText || '');
+            if (!txt || txt.length > 300) { continue; }
+            re.lastIndex = 0;
+            if (!re.test(txt)) { continue; }
+            re.lastIndex = 0;
+            var html = '', last = 0, m;
+            while ((m = re.exec(txt))) {
+                html += esc(txt.substring(last, m.index));
+                var no = m[2] + '-' + m[3];
+                html += '<a class="pm-figlink" href="pmfig:' + no + '" title="Open Figure ' + no + '">' + esc(m[1]) + '</a>';
+                last = m.index + m[1].length;
+            }
+            html += esc(txt.substring(last));
+            c.innerHTML = html;
+        }
+    })();
 })();
 </script>
 '@
 
     $inject = $inject.Replace('__PM_INITIAL_ITEMS__', $itemJson)
+    $inject = $inject.Replace('__PM_STOCK__', $stockJson)
 
     if ($RawHtml -match '(?i)</body>') {
         return ([regex]::Replace($RawHtml, '(?i)</body>', "$inject`r`n</body>", 1))
@@ -2195,15 +2308,99 @@ function Get-PmFigureTitle {
     return ''
 }
 
+function Get-PmFigureStockInfo {
+    # NO. -> local stock Location + QTY for one figure, taken from the merged
+    # section data (CombinedSections\Section N.csv, whose rows carry the
+    # Location/QTY columns matched against the parts-room CSV).  Cached per
+    # section file version.  Returns objects: { no; loc; qty }.
+    param([string]$BookDir, [string]$BookName = '', [string]$FigureRef = '')
+
+    $out = @()
+    $m = [regex]::Match("$FigureRef", '(?i)figure\s*(\d+)\s*-\s*(\d+)')
+    if (-not $m.Success -or [string]::IsNullOrWhiteSpace($BookDir)) { return $out }
+    $figKey = "Figure $($m.Groups[1].Value)-$($m.Groups[2].Value)"
+    $secFile = Join-Path $BookDir ("CombinedSections\Section {0}.csv" -f $m.Groups[1].Value)
+    if (-not (Test-Path $secFile)) { return $out }
+
+    if (-not $script:pmFigStockCache) { $script:pmFigStockCache = @{} }
+    $stamp = 0
+    try { $stamp = (Get-Item $secFile).LastWriteTimeUtc.Ticks } catch { $stamp = 0 }
+    $cacheKey = "$secFile|$figKey|$stamp"
+    if ($script:pmFigStockCache.ContainsKey($cacheKey)) { return $script:pmFigStockCache[$cacheKey] }
+
+    $map = [ordered]@{}
+    try {
+        foreach ($row in @(Import-Csv -Path $secFile)) {
+            $ref = "$($row.'REF.')"
+            if ($ref -and $ref -notmatch [regex]::Escape($figKey)) { continue }
+            $no  = "$($row.'NO.')".Trim()
+            $loc = "$($row.'Location')".Trim()
+            $qty = "$($row.'QTY')".Trim()
+            if (-not $no) { continue }
+            if ($map.Contains($no)) {
+                if ($loc -and $map[$no].loc -notmatch [regex]::Escape($loc)) { $map[$no].loc = "$($map[$no].loc) / $loc" }
+                if ($qty -and $qty -ne $map[$no].qty) { $map[$no].qty = "$($map[$no].qty) / $qty" }
+            } elseif ($loc -or $qty) {
+                $map[$no] = [pscustomobject]@{ loc = $loc; qty = $qty }
+            }
+        }
+    } catch {
+        Write-Log "Get-PmFigureStockInfo: read failed for '$secFile' — $($_.Exception.Message)"
+    }
+    foreach ($k in $map.Keys) {
+        $out += [pscustomobject]@{ no = "$k"; loc = "$($map[$k].loc)"; qty = "$($map[$k].qty)" }
+    }
+    $script:pmFigStockCache[$cacheKey] = $out
+    if ($script:pmFigStockCache.Count -gt 60) { $script:pmFigStockCache = @{ $cacheKey = $out } }
+    return $out
+}
+
+function New-PmFigureViewHtml {
+    # Builds the patched figure page the in-app viewer renders:
+    #   zoom bar, clickable SVG item numbers, LOCATION + QTY columns from the
+    #   merged section data, and figure-to-figure links (pmfig:X-Y).
+    # Returns the temp .html path (UTF-8 WITH BOM), or $null when the figure
+    # HTML cannot be found.
+    param(
+        [string]$BookDir,
+        [string]$BookName = '',
+        [string]$FigureRef = '',
+        [string[]]$No = @(),
+        [string]$HtmlPath = ''
+    )
+
+    if (-not $HtmlPath) { $HtmlPath = Find-PmBookFigureHtml -BookDir $BookDir -FigureRef $FigureRef }
+    if (-not $HtmlPath) { return $null }
+
+    $items = @($No | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $raw = [System.IO.File]::ReadAllText($HtmlPath)
+    $stockInfo = @(Get-PmFigureStockInfo -BookDir $BookDir -BookName $BookName -FigureRef $FigureRef)
+    $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items $items -Stock $stockInfo
+
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
+    if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
+    $figLabel = [System.IO.Path]::GetFileNameWithoutExtension($HtmlPath)
+    $safeFig = ($figLabel -replace '[^\w\-]', '_')
+    $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
+    # BOM required: the figure pages are UTF-8 but also carry a legacy
+    # iso-8859-1 meta tag; IE only picks UTF-8 when the BOM is present.
+    [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($true)))
+    return $tmpPath
+}
+
 function Open-PmBookFigure {
-    # Opens one parts-book figure in the in-app viewer.  When -No is supplied
-    # (the row's item number) that row is highlighted in the drawing.
+    # THE single entry point for showing a parts-book figure in-app.
+    # Used by: book REF. links, "View Figure", the parts-room figure picker,
+    # the cross-reference list/menu and the Search tab's "Open Figures" — so
+    # every path gets the same view (zoom, LOCATION/QTY columns, clickable
+    # drawing numbers, figure-to-figure links and the figure title).
+    # -No accepts one item number or several (all matching rows are highlighted).
     # Returns the viewer form (useful for tests), or $null on failure.
     param(
         [string]$BookName = '',
         [string]$BookDir = '',
         [string]$FigureRef = '',
-        [string]$No = ''
+        [string[]]$No = @()
     )
 
     # Robustness: some call paths can hand us an empty BookDir (e.g. a viewer
@@ -2253,19 +2450,22 @@ function Open-PmBookFigure {
         $figTitle = Get-PmFigureTitle -BookDir $BookDir -FigureRef $FigureRef
         $winTitle = if ($figTitle) { "Figure $figNo - $figTitle — $BookName" } else { "Figure $figNo — $BookName" }
 
-        # ALWAYS render through a patched temp copy: it adds the zoom toolbar
-        # and the clickable SVG item numbers (and an initial row highlight
-        # when -No was supplied).  The copy keeps the UTF-8 BOM — the figure
-        # pages also carry a legacy iso-8859-1 meta tag, and IE only picks
-        # UTF-8 when the BOM is present.
-        $raw     = [System.IO.File]::ReadAllText($htmlPath)
-        $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items $(if ([string]::IsNullOrWhiteSpace($No)) { @() } else { @($No) })
-        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
-        if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
-        $safeFig = ($figLabel -replace '[^\w\-]', '_')
-        $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
-        [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($true)))
-        return (Show-PmHtmlViewer -Title $winTitle -Path $tmpPath)
+        # Render through a patched temp copy: it adds the zoom toolbar, the
+        # clickable SVG item numbers, the LOCATION/QTY columns and the
+        # figure-to-figure links (and the initial row highlight when -No is
+        # supplied).  The copy keeps the UTF-8 BOM.
+        $tmpPath = New-PmFigureViewHtml -BookDir $BookDir -BookName $BookName -FigureRef $FigureRef -No $No -HtmlPath $htmlPath
+        if (-not $tmpPath) { throw "could not build the figure view for '$FigureRef'" }
+        # Figure-to-figure links inside the page open in-app (same book).
+        $nav = {
+            param($figNo)
+            try {
+                Open-PmBookFigure -BookName $BookName -BookDir $BookDir -FigureRef "Figure $figNo" | Out-Null
+            } catch {
+                Write-Log "Open-PmBookFigure: follow-up figure $figNo failed — $($_.Exception.Message)"
+            }
+        }.GetNewClosure()
+        return (Show-PmHtmlViewer -Title $winTitle -Path $tmpPath -FigureNavigator $nav)
     } catch {
         Write-Log "Open-PmBookFigure failed: $($_.Exception.GetType().Name): $($_.Exception.Message)"
         if (-not $global:PM_HEADLESS) {
@@ -2298,10 +2498,14 @@ function Open-PmFigureForCrossRefRow {
 
 function Show-PmHtmlViewer {
     # In-app HTML viewer.  -Path loads a file; -Html renders a string.
+    # -FigureNavigator is an optional scriptblock invoked with "18-7" when the
+    # page requests a figure link (href="pmfig:18-7"), letting the figure view
+    # open another figure in-app instead of navigating away.
     param(
         [Parameter(Mandatory)][string]$Title,
         [string]$Path = '',
-        [string]$Html = ''
+        [string]$Html = '',
+        [scriptblock]$FigureNavigator = $null
     )
 
     if ([string]::IsNullOrWhiteSpace($Path) -and [string]::IsNullOrWhiteSpace($Html)) {
@@ -2399,6 +2603,24 @@ function Show-PmHtmlViewer {
         param($sender, $e)
         $status.Text = "$($sender.Url)  —  ready"
     }.GetNewClosure())
+
+    if ($null -ne $FigureNavigator) {
+        $nav = $FigureNavigator
+        $wb.Add_Navigating({
+            param($sender, $e)
+            try {
+                $u = "$($e.Url)"
+                if ($u -match '(?i)pmfig:([0-9]+)-([0-9]+)') {
+                    $e.Cancel = $true
+                    $figNo = "$($Matches[1])-$($Matches[2])"
+                    Write-Log "Show-PmHtmlViewer: figure link -> Figure $figNo"
+                    & $nav $figNo
+                }
+            } catch {
+                Write-Log "Show-PmHtmlViewer: figure navigation failed — $($_.Exception.Message)"
+            }
+        }.GetNewClosure())
+    }
 
     if ($Path) {
         $uri = $Path
@@ -17604,53 +17826,16 @@ function Setup-SearchTab {
 
         if ($byFigure.Count -eq 0) { return }
 
-        # Temp files live outside the data tree so originals stay untouched.
-        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
-        if (-not (Test-Path $tempDir)) {
-            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-        }
-
+        # One shared implementation for every figure view: Open-PmBookFigure
+        # handles book-folder resolution, the patched page (zoom, LOCATION/QTY,
+        # clickable numbers, figure links), the title and the in-app viewer.
+        $cfgS = if ($script:config) { $script:config } else { $config }
         foreach ($entry in $byFigure.Values) {
-            $bookProp = $config.Books.PSObject.Properties[$entry.Handbook]
+            $bookProp = if ($cfgS -and $cfgS.Books) { $cfgS.Books.PSObject.Properties[$entry.Handbook] } else { $null }
             $volumesCsvPath = if ($bookProp) { $bookProp.Value.VolumesToUrlCsvPath } else { '' }
-            $bookDir = Get-PmBookDirectory -BookName $entry.Handbook -VolumesToUrlCsvPath $volumesCsvPath -PartsBooksDirectory $config.PartsBooksDirectory
-            $htmlFilePath = Join-Path $bookDir "HTML and CSV Files\$($entry.Figure).html"
-
-            if (-not (Test-Path $htmlFilePath)) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Figure file not found:`r`n$htmlFilePath",
-                    "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-                Write-Log "Figure file not found: $htmlFilePath"
-                continue
-            }
-
-            try {
-                $raw = [System.IO.File]::ReadAllText($htmlFilePath)
-
-                # Injects the row-highlight CSS + JS (shared helper) so every
-                # matching "NO." in the drawing is highlighted.
-                $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items $entry.Items
-
-                $safeFig = ($entry.Figure -replace '[^\w\-]', '_')
-                $tmpName = "$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html'
-                $tmpPath = Join-Path $tempDir $tmpName
-                # In-app drawing view (WebBrowser); the viewer's own
-                # "Open in Browser" button keeps the external option.
-                # BOM: the figure pages are UTF-8 with a legacy iso-8859-1
-                # meta tag — IE needs the BOM to pick UTF-8.
-                [System.IO.File]::WriteAllText(
-                    $tmpPath, $patched, (New-Object System.Text.UTF8Encoding($true)))
-
-                # In-app drawing view (WebBrowser); the viewer's own
-                # "Open in Browser" button keeps the external option.
-                Show-PmHtmlViewer -Title "Figure $($entry.Figure) — $($entry.Handbook)" -Path $tmpPath
-                Write-Log "Opened figure with highlight: $htmlFilePath (items: $($entry.Items -join ','))"
-            } catch {
-                Write-Log "Failed to open figure with highlight: $($_.Exception.Message)"
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Failed to open figure:`r`n$($_.Exception.Message)",
-                    "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-            }
+            $bookDir = Get-PmBookDirectory -BookName $entry.Handbook -VolumesToUrlCsvPath $volumesCsvPath -PartsBooksDirectory "$($cfgS.PartsBooksDirectory)"
+            Open-PmBookFigure -BookName $entry.Handbook -BookDir $bookDir -FigureRef $entry.Figure -No @($entry.Items) | Out-Null
+            Write-Log "Opened figure from Search: $($entry.Handbook) / $($entry.Figure) (items: $($entry.Items -join ','))"
         }
     })
 
@@ -19476,3 +19661,5 @@ Show-MainForm
 Write-Log "Application closed"
 # Persist any buffered log lines (Write-Log is now batched).
 Flush-PmLog
+
+
