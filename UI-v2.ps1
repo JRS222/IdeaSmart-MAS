@@ -1991,44 +1991,141 @@ function Set-PmWebBrowserEmulation {
 }
 
 function New-PmFigureHighlightHtml {
-    # Injects the row-highlight CSS + JS used by "Open Figures" into a figure
-    # page (moved out of the Search tab so the in-app viewer and the
-    # browser fallback share one implementation).  $Items = item numbers.
+    # Injects the figure-view helpers into a parts-book figure page:
+    #   - initial row highlight (item numbers opened from a book row);
+    #   - a zoom toolbar (+ / - / Reset, Ctrl+wheel) that scales the drawing;
+    #   - clickable item numbers inside the SVG: clicking one highlights the
+    #     matching row in the figure's parts table (NO. column).
+    # $Items = item numbers to highlight on load (may be empty).
     param([string]$RawHtml, $Items)
 
     $itemJson = (@($Items) | ForEach-Object {
         '"' + ([string]$_).Replace('"', '\"') + '"'
     }) -join ','
 
-    $inject = @"
+    $inject = @'
 <style>
-tr.pm-highlight-row, tr.pm-highlight-row td {
-    background-color: #ffff99 !important;
-}
+tr.pm-highlight-row, tr.pm-highlight-row td { background-color: #ffff99 !important; }
+#pmZoomBar { position: fixed; top: 6px; right: 10px; z-index: 99999;
+  font-family: "Segoe UI", Arial, sans-serif; font-size: 12px;
+  background: #f2f5f8; border: 1px solid #b8c2cc; border-radius: 4px;
+  padding: 3px 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.25); }
+#pmZoomBar button { font-size: 13px; margin: 0 2px; padding: 1px 7px; cursor: pointer; }
+#pmZoomBar span { margin-left: 6px; color: #333; }
+text.pm-num { cursor: pointer; }
+text.pm-num:hover { fill: #c0392b !important; }
 </style>
 <script>
 (function () {
-    var targets = [$itemJson];
-    if (!targets.length) { return; }
-    var norm = function (s) {
-        return (s || '').replace(/\u00a0/g, ' ').replace(/^\s+|\s+$/g, '').toUpperCase();
-    };
-    var wanted = targets.map(norm);
-    var rows = document.querySelectorAll('tr');
-    for (var i = 0; i < rows.length; i++) {
-        var cell = rows[i].cells && rows[i].cells[0];
-        if (!cell) { continue; }
-        var txt = norm(cell.innerText || cell.textContent || '');
-        for (var j = 0; j < wanted.length; j++) {
-            if (txt === wanted[j]) {
+    var initial = [__PM_INITIAL_ITEMS__];
+
+    function norm(s) { return (s || '').replace(/\u00a0/g, ' ').replace(/^\s+|\s+$/g, ''); }
+
+    // Highlights the parts-table row whose NO. cell matches n.
+    function highlightNumber(n, scroll) {
+        var key = norm(n);
+        if (!key) { return false; }
+        var found = false;
+        var rows = document.getElementsByTagName('tr');
+        for (var i = 0; i < rows.length; i++) {
+            var c = (rows[i].cells && rows[i].cells.length) ? rows[i].cells[0] : null;
+            if (!c) { continue; }
+            if (norm(c.innerText || c.textContent || '') === key) {
                 rows[i].className = (rows[i].className || '') + ' pm-highlight-row';
-                break;
+                if (scroll && rows[i].scrollIntoView) { rows[i].scrollIntoView(true); }
+                found = true;
             }
+        }
+        return found;
+    }
+
+    for (var k = 0; k < initial.length; k++) { highlightNumber(initial[k], false); }
+
+    // ---- zoom (scales the SVG drawing; the table stays at 100%) ----
+    // The figure SVGs are usually width="100%" height="100%", so scale by
+    // setting an explicit pixel size (measured once at load) — CSS "zoom" is
+    // not reliable on SVG elements in the embedded browser.
+    var svg = document.getElementById('svgAll') || document.querySelector('svg');
+    var scale = 1.0, baseW = 0, baseH = 0;
+    if (svg) {
+        var rect = svg.getBoundingClientRect ? svg.getBoundingClientRect() : null;
+        if (rect && rect.width && rect.height) {
+            baseW = rect.width; baseH = rect.height;
+        } else {
+            baseW = parseFloat(svg.getAttribute('width')) || 0;
+            baseH = parseFloat(svg.getAttribute('height')) || 0;
+        }
+    }
+    function applyZoom() {
+        if (!svg || !baseW || !baseH) { return; }
+        var wpx = Math.round(baseW * scale) + 'px';
+        var hpx = Math.round(baseH * scale) + 'px';
+        try { svg.style.width = wpx; svg.style.height = hpx; }
+        catch (e) {
+            try {
+                svg.setAttribute('width', Math.round(baseW * scale));
+                svg.setAttribute('height', Math.round(baseH * scale));
+            } catch (e1) { }
+        }
+        var lbl = document.getElementById('pmZoomVal');
+        if (lbl) { lbl.innerHTML = Math.round(scale * 100) + '%'; }
+    }
+    function setZoom(z) {
+        if (!svg) { return; }
+        scale = Math.max(0.2, Math.min(8, z));
+        applyZoom();
+    }
+    function mkBtn(text, title, fn) {
+        var b = document.createElement('button');
+        b.type = 'button'; b.innerHTML = text; b.title = title;
+        b.onclick = function (ev) { if (ev && ev.preventDefault) { ev.preventDefault(); } fn(); return false; };
+        return b;
+    }
+    function buildBar() {
+        if (document.getElementById('pmZoomBar') || !svg) { return; }
+        var bar = document.createElement('div');
+        bar.id = 'pmZoomBar';
+        bar.appendChild(mkBtn('+', 'Zoom in', function () { setZoom(scale * 1.25); }));
+        bar.appendChild(mkBtn('&minus;', 'Zoom out', function () { setZoom(scale / 1.25); }));
+        bar.appendChild(mkBtn('Reset', 'Reset zoom to 100%', function () { setZoom(1); }));
+        var lbl = document.createElement('span');
+        lbl.id = 'pmZoomVal'; lbl.innerHTML = '100%';
+        bar.appendChild(lbl);
+        document.body.appendChild(bar);
+    }
+    buildBar();
+    try {
+        document.addEventListener('wheel', function (e) {
+            if (!e || !e.ctrlKey) { return; }
+            if (e.preventDefault) { e.preventDefault(); }
+            setZoom(scale * ((e.deltaY || 0) < 0 ? 1.15 : (1 / 1.15)));
+        }, false);
+    } catch (e2) { }
+
+    // ---- clickable item numbers inside the drawing ----
+    if (svg && svg.getElementsByTagName) {
+        var texts = svg.getElementsByTagName('text');
+        for (var ti = 0; ti < texts.length; ti++) {
+            var t = texts[ti];
+            var content = norm(t.textContent || t.innerText || '');
+            if (!/^[0-9]{1,3}(\s*[,.\-\/]\s*[0-9]{1,3})*$/.test(content)) { continue; }
+            t.setAttribute('class', (t.getAttribute('class') || '') + ' pm-num');
+            try { t.style.cursor = 'pointer'; } catch (e3) { }
+            t.onclick = function (ev) {
+                var toks = (norm(this.textContent || this.innerText || '')).match(/[0-9]+/g) || [];
+                for (var j = 0; j < toks.length; j++) { highlightNumber(toks[j], true); }
+                try { this.style.setProperty('fill', '#c0392b', 'important'); } catch (e4) { }
+                if (ev && ev.stopPropagation) { ev.stopPropagation(); }
+                if (ev && ev.preventDefault) { ev.preventDefault(); }
+                return false;
+            };
         }
     }
 })();
 </script>
-"@
+'@
+
+    $inject = $inject.Replace('__PM_INITIAL_ITEMS__', $itemJson)
 
     if ($RawHtml -match '(?i)</body>') {
         return ([regex]::Replace($RawHtml, '(?i)</body>', "$inject`r`n</body>", 1))
@@ -2155,21 +2252,20 @@ function Open-PmBookFigure {
         $figNo = ($figLabel -replace '^(?i)figure\s*', '').Trim()
         $figTitle = Get-PmFigureTitle -BookDir $BookDir -FigureRef $FigureRef
         $winTitle = if ($figTitle) { "Figure $figNo - $figTitle — $BookName" } else { "Figure $figNo — $BookName" }
-        if (-not [string]::IsNullOrWhiteSpace($No)) {
-            $raw     = [System.IO.File]::ReadAllText($htmlPath)
-            $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items @($No)
-            $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
-            if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
-            $safeFig = ($figLabel -replace '[^\w\-]', '_')
-            $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
-            # BOM is required: the figure pages are UTF-8 but also carry a
-            # legacy "charset=iso-8859-1" meta tag.  IE uses the BOM when
-            # present and the meta when not — without the BOM the page renders
-            # its UTF-8 title text as mojibake (e.g. "ÎÞ¿É").
-            [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($true)))
-            return (Show-PmHtmlViewer -Title $winTitle -Path $tmpPath)
-        }
-        return (Show-PmHtmlViewer -Title $winTitle -Path $htmlPath)
+
+        # ALWAYS render through a patched temp copy: it adds the zoom toolbar
+        # and the clickable SVG item numbers (and an initial row highlight
+        # when -No was supplied).  The copy keeps the UTF-8 BOM — the figure
+        # pages also carry a legacy iso-8859-1 meta tag, and IE only picks
+        # UTF-8 when the BOM is present.
+        $raw     = [System.IO.File]::ReadAllText($htmlPath)
+        $patched = New-PmFigureHighlightHtml -RawHtml $raw -Items $(if ([string]::IsNullOrWhiteSpace($No)) { @() } else { @($No) })
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'PartsMgmt_FigViews'
+        if (-not (Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
+        $safeFig = ($figLabel -replace '[^\w\-]', '_')
+        $tmpPath = Join-Path $tempDir ("$safeFig-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.html')
+        [System.IO.File]::WriteAllText($tmpPath, $patched, (New-Object System.Text.UTF8Encoding($true)))
+        return (Show-PmHtmlViewer -Title $winTitle -Path $tmpPath)
     } catch {
         Write-Log "Open-PmBookFigure failed: $($_.Exception.GetType().Name): $($_.Exception.Message)"
         if (-not $global:PM_HEADLESS) {
