@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy this over PmServer.json (next to UI-v2.ps1) to use the real USPS hosts instead of the local mock server.",
+  "_comment": "Production USPS endpoints (same as the branch default). Copy over PmServer.json (next to UI-v2.ps1) to restore the real USPS hosts after a LAN mock-server test.",
   "MtscBaseUrl": "https://www1.mtsc.usps.gov/apps/phbk",
   "EmarsOrigin": "http://emarssu3.eng.usps.gov",
   "SitesListEndpointUrl": "http://emarssu3.eng.usps.gov/pemarsnp/nm_national_stock.stockroom_criteria",

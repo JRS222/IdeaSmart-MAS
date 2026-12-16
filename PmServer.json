@@ -1,6 +1,7 @@
 {
-  "MtscBaseUrl": "http://192.168.1.155:8765/apps/phbk",
-  "EmarsOrigin": "http://192.168.1.155:8765",
-  "SitesListEndpointUrl": "http://192.168.1.155:8765/pemarsnp/nm_national_stock.stockroom_criteria",
-  "PartsVolumesEndpointUrl": "http://192.168.1.155:8765/apps/mtsc/index.php"
+  "_comment": "Production USPS endpoints — the branch default. For the LAN mock server (offline test) replace these four values with the http://192.168.1.155:8765 bases shown in README: Offline install test.",
+  "MtscBaseUrl": "https://www1.mtsc.usps.gov/apps/phbk",
+  "EmarsOrigin": "http://emarssu3.eng.usps.gov",
+  "SitesListEndpointUrl": "http://emarssu3.eng.usps.gov/pemarsnp/nm_national_stock.stockroom_criteria",
+  "PartsVolumesEndpointUrl": "https://www1.mtsc.usps.gov/apps/mtsc/index.php"
 }

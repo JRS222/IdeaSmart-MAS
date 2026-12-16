@@ -3565,16 +3565,18 @@ function Invoke-PmHttpPost {
     return $resp.Content
 }
 
-# ---- Network base overrides (mock / offline server, see README) --------------
+# ---- Network base overrides (production USPS hosts; LAN mock is opt-in) -----
 # Resolution order for every override: env var PM_<Name>  ->  PmServer.json next
 # to the script  ->  Config.json top-level key  ->  WorkTracking key  ->  default.
 #
-# TEST BUILD (feature/html-source-backend, offline-install test): the defaults
-# below point at the PmMockServer running on the LAN host 192.168.1.155:8765, so
-# a naked install downloads from it with no configuration at all.  To go back to
-# the production USPS hosts, set the four values in PmServer.json (see
-# PmServer.production.json) or the PM_* environment variables.
-$script:pmDefaultServerBase = 'http://192.168.1.155:8765'
+# DEFAULT = the production USPS hosts:
+#   eMARS  http://emarssu3.eng.usps.gov
+#   MTSC   https://www1.mtsc.usps.gov/apps/phbk
+# so the branch runs against the real intranet with no configuration.  To use
+# the LAN mock server instead (tools/PmMockServer, see README "Offline install
+# test"), point the four values in PmServer.json at it or set the PM_*
+# environment variables; leave this empty for production.
+$script:pmDefaultServerBase = ''
 
 function Get-PmServerSidecar {
     $path = Join-Path $PSScriptRoot 'PmServer.json'

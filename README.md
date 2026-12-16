@@ -18,31 +18,41 @@ The application is driven by a single script, `UI-Script.ps1`, plus a small on-d
 
 > **You are reading the `feature/html-source-backend` branch.**
 > This is a **preview** of the next backend: the downloaded handbook HTML is the
-> single source of truth, per-figure CSV conversion is gone, and each book gets one
-> pre-cross-referenced `BookData.json`. The shipped product remains `main`
-> (see that branch's README). Everything below the *Branch internals* section is
-> the shared user guide and still applies.
+> single source of truth, per-figure CSV conversion is gone, the merged section CSVs
+> are the only stored book data (the per-book database and search index are derived
+> from them on demand), and network defaults are the production USPS endpoints.
+> The shipped product remains `main` (see that branch's README). Everything below
+> the *Branch internals* section is the shared user guide and still applies.
 
 ---
 
 ## Branch internals — what `UI-v2.ps1` does differently on this branch
 
-Four changes, all behind the same single-script UI:
+Five changes, all behind the same single-script UI:
 
 1. **HTML is the source of truth.** The merge parses each figure page in memory
    (`Get-PmFigureTableRows`) instead of reading a per-figure CSV. `Convert-HtmlFigureToCsv`
    survives only as an optional export/debug helper.
 2. **No `SectionNames.txt`.** Section names live in `Config.json` → `Books.<name>.SectionMap`
    (written at download time; the tree parser returns the map directly).
-3. **One pre-cross-referenced database per book: `BookData.json`.**
-   - `Sections[]` — key, display name, headers, rows (Location/QTY already joined with the parts room)
-   - `Figures[]` — figure number → title + section (so the viewer needs no `Volumes-to-URL.csv` lookup)
-   - Book view, figure titles and figure stock columns read this file (session-cached);
-     section CSVs remain as a fallback and as the Excel-export source.
+3. **Derived per-book database — no stored `BookData.json`.**
+   - `Get-PmBookDatabase` builds `Sections[]` (key, display name, headers, rows with
+     Location/QTY already joined) from `CombinedSections\Section N.csv` and `Figures[]`
+     (number → title + section) from `Volumes-to-URL.csv`; it is session-cached by
+     file mtime and never written to disk.
+   - Book view, figure titles and figure stock columns use it; the merged CSVs are the
+     single source of truth (and the Excel-export source).
+   - `BookIndex.tsv` (search) is the only derived file kept, rebuilt by
+     `Update-PmBookSearchIndex` on book creation / Update Parts Books.
 4. **Figure pages are processed once at download time.** Each downloaded page is
    re-encoded to UTF-8 with BOM, the legacy `charset=iso-8859-1` meta tag is removed,
    and the static view block (zoom bar, clickable drawing numbers, figure links,
    stock-column helpers) is embedded once behind a version marker.
+5. **C# data pipeline with atomic writes.** Stockroom HTML parsing/merging, downloads,
+   figure-page processing and the data writers run through compiled helpers
+   (`PmStockroom`, `PmHttp`, `PmFigureHtml`, `PmAtomic`); every data file is written to
+   a temp file in the same folder and swapped in, so no reader ever sees a half-written
+   Config, CSV, index or figure page.
 
 ### Pipeline on this branch
 
@@ -53,27 +63,25 @@ flowchart LR
     B --> D["Get-PmFigureTableRows<br/>(in-memory parts-table parse)"]
     D --> M["Merge-PartsBookSections"]
     R1["Parts Room/&lt;site&gt;.csv<br/>(+ Same Day CSVs)"] --> M
-    M --> S1["CombinedSections/Section N.csv<br/>(fallback + Excel export)"]
-    M --> S2["BookData.json<br/>(pre-cross-referenced: sections + figure index)"]
+    M --> S1["CombinedSections/Section N.csv<br/>(single source of truth)"]
+    S1 --> S2["Derived in memory<br/>Get-PmBookDatabase · BookIndex.tsv"]
     S2 --> V1["Book view · Search · figure titles · stock columns"]
     S1 --> X1["Excel workbook (.xlsx mirror)"]
 ```
 
-### `BookData.json` shape
+### Derived per-book database (no `BookData.json` file)
 
 ```mermaid
 flowchart TD
-    DB["&lt;BookDir&gt;\BookData.json"] --> META["Version · Book · GeneratedUtc"]
-    DB --> SEC["Sections []"]
-    DB --> FIG["Figures []"]
-    SEC --> S1["Key: 'Section 2'"]
-    SEC --> S2["Name: 'Section 2 - SYSTEM-LEVEL PARTS INFORMATION'"]
-    SEC --> S3["Headers: NO. · PART DESCRIPTION · REF. · STOCK NO.<br/>PART NO. · CAGE · Location · QTY"]
-    SEC --> S4["Rows: [ values... ] (already joined with stock)"]
-    FIG --> F1["No: '4-10'"]
-    FIG --> F2["Title: 'Waterfall Front Panel Assembly'"]
-    FIG --> F3["Section: 'Section 4'"]
+    CS["CombinedSections/Section N.csv"] --> SEC["Sections[]<br/>Key: 'Section 2' · Name from Config SectionMap<br/>Headers: NO. · PART DESCRIPTION · REF. · STOCK NO. · PART NO. · CAGE · Location · QTY<br/>Rows: [ values... ] (already joined with stock)"]
+    VU["Volumes-to-URL.csv"] --> FIG["Figures[]<br/>No: '4-10' → Title · Section"]
+    SEC --> DB["Get-PmBookDatabase<br/>(session-cached, derived on demand)"]
+    FIG --> DB
 ```
+
+The merged CSVs are the single source of truth: the database is rebuilt in memory
+(mtime-keyed session cache) and never stored. Legacy `BookData.json` files are ignored
+and removed when a book is re-indexed.
 
 ### Opening a figure (no rebuild at click time)
 
@@ -95,7 +103,7 @@ flowchart TD
     A["NSN · OEM · Description<br/>Book · Section (optional narrowing)"] --> B["Enter / Search"]
     B --> C["Search-Parts"]
     C --> D["Get-PmSearchPartsRoomRows<br/>(cached: local + Same Day)"]
-    C --> E["Search-PmBookRows<br/>(cached per-book indexes over BookData.json)"]
+    C --> E["Search-PmBookRows<br/>(C# engine over BookIndex.tsv)"]
     D --> F["Availability (with Show 0-qty parts)"]
     D --> G["Same Day"]
     E --> H["Cross Reference — all books by default"]
@@ -110,7 +118,7 @@ flowchart TD
 flowchart LR
     A["Historian list: right-click<br/>'Open Related Figure(s)'"] --> B["Resolve-PmHistorianContext"]
     B --> C["Part numbers from the event payload<br/>(payload.job.parts ...)"]
-    C --> D["Lookup across BookData.json indexes<br/>(book · section · figure · NO · location · qty)"]
+    C --> D["Lookup across the derived book indexes<br/>(book · section · figure · NO · location · qty)"]
     D --> E["One hit: Open-PmBookFigure<br/>Several: picker"]
 ```
 
@@ -134,7 +142,7 @@ flowchart TD
 |---|---|---|
 | Figure data source | `Figure x-y.csv` per figure (converted at download) | the figure HTML, parsed in memory at merge time |
 | Section names | `SectionNames.txt` in each book folder | `Config.json` → `SectionMap` |
-| Book data for viewers | `CombinedSections/Section N.csv` | `BookData.json` (CSV kept as fallback / Excel source) |
+| Book data for viewers | `CombinedSections/Section N.csv` | same CSVs (single source) + in-memory derived database |
 | Figure open path | always builds a patched temp copy | loads the processed page directly + `window.pmApply(...)` |
 | Figure page contents | original download | UTF-8+BOM, legacy meta removed, static view block embedded (v4) |
 | Search cross-reference | only when Book **and** Section are chosen | all books by default; Book/Section narrow it |
@@ -151,14 +159,15 @@ The migrations are additive; you can switch back to `main` at any time.
 2. Reprocess figure pages (adds the current view block):
    `Optimize-PmFigureFolder -BookDir <book folder>` for each book — or simply run
    **Rebuild Book Data** in a book viewer, which does it for that book.
-3. Generate the databases: book creator/rebuild writes `BookData.json` per book;
-   to backfill every book at once, call `Write-PmBookDatabase -BookDir <book> -BookName <name>`
-   for each entry in `Config.json → Books`.
-4. Nothing else is required — with no `BookData.json` the app falls back to the
-   section CSVs, so a partially migrated install still works.
+3. Re-index for search (the book creator and **Update Parts Books** do this
+   automatically): `Update-PmBookSearchIndex -BookDir <book> -BookName <name>` for
+   each entry in `Config.json → Books`. Legacy `BookData.json` files are ignored and
+   removed when a book is re-indexed.
+4. Nothing else is required — with no `BookIndex.tsv` the PowerShell fallback builds
+   the search rows from the section CSVs, so a partially migrated install still works.
 
-**Rollback:** copy the `main` version of `UI-v2.ps1` back. The extra
-`BookData.json` files and the newer figure-page blocks are ignored by that build.
+**Rollback:** copy the `main` version of `UI-v2.ps1` back. The branch's extra files
+(`BookIndex.tsv`, processed figure pages, `CombinedSections`) are ignored by that build.
 
 ### Compiled C# components (`Add-Type`)
 
@@ -170,6 +179,10 @@ The hot paths are compiled once at startup — no install, .NET Framework only:
 | `ThemeNative` | `DwmSetWindowAttribute` P/Invoke | dark title bar / scrollbars |
 | `PmSearchEngine` | builds `BookIndex.tsv`, loads all per-book indexes on a background thread, searches handbook rows (`Search` / `FindUsage`) | PowerShell index build + scan cost ~25 s per session; C# builds one book in ~7 ms, loads 86k rows in ~0.7 s and searches them in ~20-40 ms |
 | `PmRoomEngine` | parses Parts Room + Same Day CSVs, caches match keys, searches the stock rows | PowerShell spent ~22 s on `Add-Member` for 43,684 rows; C# loads them in ~0.7 s and searches in ~10 ms |
+| `PmStockroom` | eMARS stockroom HTML → rows + CSV merge (same rules as the PS parsers) | 10,921 rows: 5.9 s → **0.36 s** (laptop 26 s → 0.77 s); full site update 30 s → **0.52 s** |
+| `PmHttp` | fast GET (`GetBytes` / `GetString`, `HttpWebRequest`) | stockroom page 2.6 s → **50 ms**; figure pages ~1 s → **~70 ms** |
+| `PmFigureHtml` | build-time figure-page processing (`Optimize-PmFigureHtmlFile`) | same bytes as the PS optimizer, lower overhead |
+| `PmAtomic` | temp-file + replace writes for every data writer | no half-written Config / CSV / index / HTML |
 
 ```mermaid
 flowchart LR
@@ -180,7 +193,7 @@ flowchart LR
     D --> E
     E --> F["Search-Parts: C# scan"]
     E --> G["Where-used: C# scan"]
-    C --> H["BookIndex.tsv built by<br/>Write-PmBookDatabase"]
+    C --> H["BookIndex.tsv built by<br/>Update-PmBookSearchIndex"]
 ```
 
 Measured on this 18-book install (fresh PowerShell 5.1 process, real data):
@@ -194,8 +207,9 @@ Measured on this 18-book install (fresh PowerShell 5.1 process, real data):
 | Where-used lookup | 22 ms (already indexed) | **22 ms** |
 | Build one book's index (`MS-141`, 1,608 rows) | (part of the 25 s session cost) | **7 ms** |
 
-`BookIndex.tsv` is written next to `BookData.json` by `Write-PmBookDatabase`; if it is absent the
-PowerShell index path still answers the search correctly (just slower for that session).
+`BookIndex.tsv` is written by `Update-PmBookSearchIndex` (Parts Book Creator and Update
+Parts Books); if it is absent the PowerShell index path still answers the search
+correctly (just slower for that session).
 #### View and merge accelerators (second pass)
 
 | Class | Job | Before (PowerShell) | After (C#) |
@@ -213,13 +227,47 @@ anything throws.
 580 ms warm and 709 ms DataTable build before → **125 ms cold / 13 ms warm**; 90 ms tabs);
 `Add-PmSheetTabs` builds DataTables through `PmSheetBuilder.ToDataTable`; `PmCsvReader.ReadFile`
 delegates to the C# CSV reader (the PS class remains for callers that reference it).
-### Offline install test: the LAN mock server (`PmMockServer`)
 
-> **Test build notice:** this branch's `UI-v2.ps1` defaults every network base to a
-> local mock of the USPS hosts (`$script:pmDefaultServerBase = 'http://192.168.1.155:8765'`),
-> so a **naked install** on another PC on this LAN can download parts-room pages, book
-> lists, handbook trees and figure pages without the USPS intranet. Set the overrides
-> below (or `PmServer.production.json`) to go back to the real hosts.
+#### Storage, install speed and atomic writes (third pass)
+
+| Change | Before | After |
+|---|---|---|
+| Stockroom HTML parse (10,921 rows) | 5.9 s (laptop ~26 s) | **0.36 s** (laptop 0.77 s) — byte-identical values |
+| `Update-SinglePartsRoomFromUrl` (download → parse → merge → write) | 30 s (laptop 31.8 s) | **0.52 s** (laptop 1.43 s) — CSV byte-identical to the PS path |
+| Stockroom page download | 2.64 s | **50 ms** |
+| Two figure pages (download + process) | ~2 s | **0.14 s** (laptop 0.46 s) |
+| Installation wizard, parts-room step | 32.9 s | **2.1 s** |
+| `BookData.json` on disk | 10.66 MB / 18 books | **0 MB** — derived in memory (`Get-PmBookDatabase`) |
+
+- `BookData.json` is no longer written; `CombinedSections\Section N.csv` + `Volumes-to-URL.csv`
+  are the single source. The derived database is content-identical to the old file
+  (verified: 0 row / name / header / figure differences on MS-141 and MS-174).
+- All data writes are atomic (temp file in the same folder → `File.Replace`/move, with
+  retries): `Config.json`, parts-room CSVs, `CombinedSections` CSVs, `BookIndex.tsv`,
+  section CSVs written by Update Parts Books, figure/stockroom HTML, optimized pages.
+- `Update-PartsRoom` and `Add Same Day Parts Room` now share the C# stockroom engine
+  (`Update-SinglePartsRoomFromUrl`); the old PowerShell parsers/mergers remain as
+  offline fallbacks (`...Legacy`) and as the byte-parity reference.
+
+### Offline install test: the LAN mock server (`PmMockServer`) — optional
+
+> **Defaults are the production USPS hosts** (eMARS `http://emarssu3.eng.usps.gov`,
+> MTSC `https://www1.mtsc.usps.gov/apps/phbk`), so the branch runs against the real
+> intranet with no configuration. The mock server below reproduces the same endpoints
+> from data already downloaded on a PC, for testing with no intranet access. To use it,
+> point `PmServer.json` next to the script at the mock server (or set the `PM_*`
+> environment variables):
+>
+> ```json
+> {
+>   "MtscBaseUrl": "http://192.168.1.155:8765/apps/phbk",
+>   "EmarsOrigin": "http://192.168.1.155:8765",
+>   "SitesListEndpointUrl": "http://192.168.1.155:8765/pemarsnp/nm_national_stock.stockroom_criteria",
+>   "PartsVolumesEndpointUrl": "http://192.168.1.155:8765/apps/mtsc/index.php"
+> }
+> ```
+>
+> `PmServer.production.json` is the production set, to restore `PmServer.json` afterwards.
 
 `tools\PmMockServer\server.py` (Python 3, no packages) serves the data already
 downloaded on this PC (`PartsMgmt`), reproducing the exact endpoints the app calls:
@@ -251,33 +299,34 @@ New-NetFirewallRule -DisplayName "PmMockServer 8765" -Direction Inbound -Protoco
 
 **Naked-install steps on the test PC** — only `UI-v2.ps1` needs to be copied:
 
-1. Run `UI-v2.ps1` → Installation Setup wizard → choose a data root (a blank CSV
-   source folder is fine; the lists are fetched next).
-2. Settings → Installation → **Regenerate Sites List** (296 sites) and
-   **Regenerate Parts Volumes List** (96 books).
-3. Actions → **Update Parts Room** → pick a site (e.g. BROCKTON PDC, MA) → 10,921 rows.
-4. Actions → **Add Parts Book** → pick handbooks (e.g. MS-141) → tree + figure pages
-   come from the mock, then merge + `BookData.json` are built automatically.
-5. Optional: Actions → **Add Same Day Parts Room** (BOSTON PDC / CENTRAL MASS PDC /
+1. Run `UI-v2.ps1` → Installation Setup wizard → choose a data root. The **Facility
+   (opt)** dropdown loads the live site list (296); pick your site and **Create /
+   Verify** builds the parts room (10,921 rows for BROCKTON), caches `Sites.csv` and the
+   96-book catalog. Leave it blank to do this later from Actions → **Update Parts
+   Room**, which uses the same live-listed site picker and remembers the choice.
+2. Actions → **Add Parts Book** → pick handbooks (e.g. MS-141) → tree + figure pages
+   come from the server, then merge + `BookIndex.tsv` are built automatically.
+3. Optional: Actions → **Add Same Day Parts Room** (BOSTON PDC / CENTRAL MASS PDC /
    PROVIDENCE PDC are served by the mock).
 
 **Override order** (first match wins): env var `PM_<Name>` (e.g. `PM_MtscBaseUrl`,
 `PM_EmarsOrigin`, `PM_SitesListEndpointUrl`, `PM_PartsVolumesEndpointUrl`) →
 `PmServer.json` next to the script → `Config.json` top-level key → `WorkTracking.<Name>`
-→ built-in default. To switch back to production hosts, copy `PmServer.production.json`
-over `PmServer.json` (for an existing config also change `EmarsOrigin` in Settings),
-or blank `$script:pmDefaultServerBase` in the script.
+→ built-in default (production hosts). For a mock test, point `PmServer.json` at the LAN
+server as shown above; for an existing config also set the eMARS origin in Settings
+(it is stored in `WorkTracking.EmarsOrigin`).
 
 Mock limits: only the 18 books and 4 stockroom sites present in the `PartsMgmt`
 data folder; no eDAC worksheet pages and no eCBM XML endpoints (work-order / PM
 features still need the real intranet).
 ### Known limitations on this branch
 
-- The **first** search of a session warms the per-book indexes (measured ~24 s on
-  an 18-book / 151k-row install, then ~0.97 s per search). A flat TSV index was
-  tried and rejected: PS 5.1 tab-splitting was slower than `ConvertFrom-Json`.
-- Parts Room / Same Day Parts Room are still CSV-backed; giving them the same
-  pre-cross-referenced JSON store is the next step on this branch.
+- Storage is plain files under the data root (CSV/JSON, with C# fast paths and atomic
+  writes); there is no database engine.
+- The first search of a session warms `BookIndex.tsv` in the background (C#: all 18
+  books in ~0.7 s); until it is ready the PowerShell fallback answers from the CSVs.
+- The LAN mock server only serves the 18 books / 4 stockroom sites present in its
+  `PartsMgmt` folder; eDAC worksheets and eCBM XML endpoints still need the real intranet.
 - Everything still runs on base Windows + Office + PowerShell 5.1 — no installs,
   no services, file-based storage only.
 
