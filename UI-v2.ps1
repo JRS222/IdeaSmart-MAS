@@ -2880,6 +2880,440 @@ public static class PmFigureHtml
 
 "@ -ErrorAction SilentlyContinue
 
+# ---- PmHtmlDoc: built-in HTML parser/DOM -----------------------------------
+# Replaces the MSHTML "HTMLFile" COM document for eDAC / PM checklist /
+# handbook-tree parsing.  Some managed PCs block MSHTML: the COM object is
+# created but its first DOM call throws "NotSupportedException: Unspecified
+# error" (work-PC eDAC fetch failure).  Pure .NET, always available.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+
+// ============================================================================
+// PmHtmlDom — small tolerant HTML parser/DOM used wherever the script reads
+// HTML (eDAC worksheets, PM checklists, handbook trees).
+//
+// It replaces the MSHTML "HTMLFile" COM document, which is blocked or
+// unavailable on some managed PCs: there the COM object can still be created,
+// but its first DOM call throws "System.NotSupportedException: Unspecified
+// error" (seen on the eDAC fetch path at ConvertFrom-eDacWorksheet).  This
+// parser is pure .NET, so it behaves the same on every machine.
+//
+// Implements only the DOM slice the parsers use:
+//   getElementsByTagName(tag), getElementById(id), getAttribute(name),
+//   innerText, innerHTML, className, id, length, item().
+// ============================================================================
+
+public class PmHtmlNode
+{
+    public string Tag = "";
+    public Dictionary<string, string> Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public PmHtmlNode Parent;
+    public string InnerHtml = "";
+    public string InnerText = "";
+
+    internal List<PmHtmlNode> Children = new List<PmHtmlNode>();
+    internal StringBuilder TextBuf = new StringBuilder();
+    internal int ContentStart = -1;
+
+    public PmHtmlNode(string tag, PmHtmlNode parent)
+    {
+        Tag = tag;
+        Parent = parent;
+    }
+
+    public string Id
+    {
+        get { string v; return Attributes.TryGetValue("id", out v) ? v : ""; }
+    }
+
+    public string ClassName
+    {
+        get { string v; return Attributes.TryGetValue("class", out v) ? v : ""; }
+    }
+
+    public string getAttribute(string name)
+    {
+        if (name == null) { return null; }
+        string v;
+        return Attributes.TryGetValue(name, out v) ? v : null;
+    }
+
+    public PmHtmlNodeList getElementsByTagName(string tag)
+    {
+        PmHtmlNodeList list = new PmHtmlNodeList();
+        Collect(this, tag, list);
+        return list;
+    }
+
+    internal static void Collect(PmHtmlNode node, string tag, PmHtmlNodeList list)
+    {
+        for (int i = 0; i < node.Children.Count; i++)
+        {
+            PmHtmlNode c = node.Children[i];
+            if (tag == "*" || string.Equals(c.Tag, tag, StringComparison.OrdinalIgnoreCase)) { list.Add(c); }
+            Collect(c, tag, list);
+        }
+    }
+}
+
+public class PmHtmlNodeList : IEnumerable
+{
+    private readonly List<PmHtmlNode> _items = new List<PmHtmlNode>();
+
+    public int Length { get { return _items.Count; } }
+
+    public PmHtmlNode Item(int index)
+    {
+        return (index >= 0 && index < _items.Count) ? _items[index] : null;
+    }
+
+    public IEnumerator GetEnumerator() { return _items.GetEnumerator(); }
+
+    internal void Add(PmHtmlNode node) { _items.Add(node); }
+}
+
+public class PmHtmlDoc
+{
+    public PmHtmlNode Root;
+
+    private static readonly HashSet<string> VoidTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "area", "base", "basefont", "br", "col", "embed", "frame", "hr", "img", "input",
+        "isindex", "keygen", "link", "meta", "param", "source", "track", "wbr"
+    };
+
+    private static readonly HashSet<string> BlockTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "p", "div", "tr", "td", "th", "li", "ul", "ol", "table", "tbody", "thead", "tfoot",
+        "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "section", "article",
+        "header", "footer", "br", "hr", "dt", "dd", "dl", "form", "fieldset"
+    };
+
+    private static readonly HashSet<string> RawTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "script", "style", "noscript", "template"
+    };
+
+    private static readonly Regex AttrRx = new Regex(
+        "([A-Za-z_:][A-Za-z0-9_:.\\-]*)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+)))?",
+        RegexOptions.Compiled);
+
+    public PmHtmlDoc()
+    {
+        Root = new PmHtmlNode("#document", null);
+    }
+
+    public PmHtmlNodeList getElementsByTagName(string tag)
+    {
+        return Root.getElementsByTagName(tag);
+    }
+
+    public PmHtmlNode getElementById(string id)
+    {
+        if (id == null) { return null; }
+        return FindById(Root, id);
+    }
+
+    private static PmHtmlNode FindById(PmHtmlNode node, string id)
+    {
+        for (int i = 0; i < node.Children.Count; i++)
+        {
+            PmHtmlNode c = node.Children[i];
+            string v;
+            if (c.Attributes.TryGetValue("id", out v) && string.Equals(v, id, StringComparison.OrdinalIgnoreCase)) { return c; }
+            PmHtmlNode found = FindById(c, id);
+            if (found != null) { return found; }
+        }
+        return null;
+    }
+
+    // ---- tolerant single-pass parser -------------------------------------
+
+    public static PmHtmlDoc Parse(string html)
+    {
+        PmHtmlDoc doc = new PmHtmlDoc();
+        if (string.IsNullOrEmpty(html))
+        {
+            doc.Root.InnerHtml = "";
+            doc.Root.InnerText = "";
+            return doc;
+        }
+
+        List<PmHtmlNode> stack = new List<PmHtmlNode>();
+        stack.Add(doc.Root);
+        int len = html.Length;
+        int pos = 0;
+
+        while (pos < len)
+        {
+            int lt = html.IndexOf('<', pos);
+
+            if (lt < 0)
+            {
+                AppendText(html.Substring(pos), stack);
+                break;
+            }
+            if (lt > pos) { AppendText(html.Substring(pos, lt - pos), stack); }
+
+            // comments, doctype, processing instructions
+            if (lt + 3 < len && string.CompareOrdinal(html, lt, "<!--", 0, 4) == 0)
+            {
+                int endC = html.IndexOf("-->", lt + 4, StringComparison.Ordinal);
+                pos = (endC < 0) ? len : endC + 3;
+                continue;
+            }
+            if (lt + 1 < len && (html[lt + 1] == '!' || html[lt + 1] == '?'))
+            {
+                int endD = html.IndexOf('>', lt + 2);
+                pos = (endD < 0) ? len : endD + 1;
+                continue;
+            }
+
+            // closing tag
+            if (lt + 1 < len && html[lt + 1] == '/')
+            {
+                int gt = html.IndexOf('>', lt + 2);
+                if (gt < 0) { pos = len; break; }
+                string closeName = html.Substring(lt + 2, gt - lt - 2).Trim();
+                int matchIdx = -1;
+                for (int k = stack.Count - 1; k >= 1; k--)
+                {
+                    if (string.Equals(stack[k].Tag, closeName, StringComparison.OrdinalIgnoreCase)) { matchIdx = k; break; }
+                }
+                if (matchIdx >= 1)
+                {
+                    for (int k = stack.Count - 1; k >= matchIdx; k--)
+                    {
+                        CloseNode(stack[k], html, lt, stack);
+                    }
+                }
+                pos = gt + 1;
+                continue;
+            }
+
+            // opening tag: scan name
+            int p = lt + 1;
+            while (p < len && (char.IsLetterOrDigit(html[p]) || html[p] == ':' || html[p] == '-' || html[p] == '_')) { p++; }
+            if (p == lt + 1)
+            {
+                // stray '<' in text
+                AppendText("<", stack);
+                pos = lt + 1;
+                continue;
+            }
+            string tag = html.Substring(lt + 1, p - lt - 1);
+
+            // scan to the closing '>' (quotes respected)
+            int q = p;
+            int gt2 = -1;
+            char quote = '\0';
+            while (q < len)
+            {
+                char ch = html[q];
+                if (quote != '\0') { if (ch == quote) { quote = '\0'; } q++; continue; }
+                if (ch == '"' || ch == '\'') { quote = ch; q++; continue; }
+                if (ch == '>') { gt2 = q; break; }
+                q++;
+            }
+            if (gt2 < 0 || (gt2 - lt) > 4000)
+            {
+                // Unterminated quote (or an absurdly long "tag"): retry without
+                // quote awareness; if there is still no '>', treat the rest as
+                // plain text.  Real eMARS checklists contain broken markup like
+                // <td class="x> and must not derail the whole document.
+                int loose = html.IndexOf('>', p);
+                if (loose < 0)
+                {
+                    AppendText(html.Substring(lt), stack);
+                    pos = len;
+                    break;
+                }
+                gt2 = loose;
+            }
+            string attrText = html.Substring(p, Math.Max(0, gt2 - p));
+            bool selfClose = false;
+            string trimmedAttr = attrText.TrimEnd();
+            if (trimmedAttr.EndsWith("/", StringComparison.Ordinal))
+            {
+                selfClose = true;
+                attrText = trimmedAttr.Substring(0, trimmedAttr.Length - 1);
+            }
+
+            PmHtmlNode node = new PmHtmlNode(tag, stack[stack.Count - 1]);
+            ParseAttributes(attrText, node);
+
+            // implicit closes for common malformed markup
+            AutoCloseForOpen(stack, tag, html, lt);
+
+            stack[stack.Count - 1].Children.Add(node);
+
+            bool isVoid = selfClose || VoidTags.Contains(tag);
+            if (tag.Equals("br", StringComparison.OrdinalIgnoreCase))
+            {
+                node.InnerText = "\n";
+                AppendRawText("\n", stack);
+                pos = gt2 + 1;
+                continue;
+            }
+            if (isVoid)
+            {
+                node.ContentStart = gt2 + 1;
+                node.InnerHtml = "";
+                node.InnerText = "";
+                pos = gt2 + 1;
+                continue;
+            }
+            if (RawTags.Contains(tag))
+            {
+                // raw-text element (script/style/...): consume verbatim to its end tag
+                int rawStart = Math.Min(gt2 + 1, len);
+                int closeIdx = html.IndexOf("</" + tag, rawStart, StringComparison.OrdinalIgnoreCase);
+                string raw;
+                if (closeIdx < 0)
+                {
+                    raw = html.Substring(rawStart);
+                    pos = len;
+                }
+                else
+                {
+                    raw = html.Substring(rawStart, closeIdx - rawStart);
+                    int endGt = html.IndexOf('>', closeIdx);
+                    pos = (endGt < 0) ? len : endGt + 1;
+                }
+                node.ContentStart = rawStart;
+                node.InnerHtml = raw;
+                node.InnerText = "";
+                pos = Math.Max(pos, rawStart);
+                continue;
+            }
+
+            node.ContentStart = gt2 + 1;
+            stack.Add(node);
+            pos = gt2 + 1;
+        }
+
+        // close anything still open at EOF
+        for (int k = stack.Count - 1; k >= 1; k--)
+        {
+            CloseNode(stack[k], html, len, stack);
+        }
+        doc.Root.InnerHtml = html;
+        doc.Root.InnerText = doc.Root.TextBuf.ToString();
+        return doc;
+    }
+
+    private static void AutoCloseForOpen(List<PmHtmlNode> stack, string tag, string html, int tagStart)
+    {
+        if (tag.Equals("td", StringComparison.OrdinalIgnoreCase) || tag.Equals("th", StringComparison.OrdinalIgnoreCase))
+        {
+            while (stack.Count > 1 && (stack[stack.Count - 1].Tag.Equals("td", StringComparison.OrdinalIgnoreCase) || stack[stack.Count - 1].Tag.Equals("th", StringComparison.OrdinalIgnoreCase)))
+            {
+                CloseNode(stack[stack.Count - 1], html, tagStart, stack);
+            }
+        }
+        else if (tag.Equals("tr", StringComparison.OrdinalIgnoreCase))
+        {
+            while (stack.Count > 1)
+            {
+                string t = stack[stack.Count - 1].Tag;
+                if (t.Equals("td", StringComparison.OrdinalIgnoreCase) || t.Equals("th", StringComparison.OrdinalIgnoreCase) || t.Equals("tr", StringComparison.OrdinalIgnoreCase))
+                {
+                    CloseNode(stack[stack.Count - 1], html, tagStart, stack);
+                }
+                else { break; }
+            }
+        }
+        else if (tag.Equals("li", StringComparison.OrdinalIgnoreCase))
+        {
+            while (stack.Count > 1 && stack[stack.Count - 1].Tag.Equals("li", StringComparison.OrdinalIgnoreCase))
+            {
+                CloseNode(stack[stack.Count - 1], html, tagStart, stack);
+            }
+        }
+        else if (tag.Equals("p", StringComparison.OrdinalIgnoreCase))
+        {
+            while (stack.Count > 1 && stack[stack.Count - 1].Tag.Equals("p", StringComparison.OrdinalIgnoreCase))
+            {
+                CloseNode(stack[stack.Count - 1], html, tagStart, stack);
+            }
+        }
+        else if (tag.Equals("option", StringComparison.OrdinalIgnoreCase))
+        {
+            while (stack.Count > 1 && stack[stack.Count - 1].Tag.Equals("option", StringComparison.OrdinalIgnoreCase))
+            {
+                CloseNode(stack[stack.Count - 1], html, tagStart, stack);
+            }
+        }
+        else if (tag.Equals("tbody", StringComparison.OrdinalIgnoreCase) || tag.Equals("thead", StringComparison.OrdinalIgnoreCase) || tag.Equals("tfoot", StringComparison.OrdinalIgnoreCase))
+        {
+            while (stack.Count > 1)
+            {
+                string t = stack[stack.Count - 1].Tag;
+                if (t.Equals("td", StringComparison.OrdinalIgnoreCase) || t.Equals("th", StringComparison.OrdinalIgnoreCase) || t.Equals("tr", StringComparison.OrdinalIgnoreCase) || t.Equals("thead", StringComparison.OrdinalIgnoreCase) || t.Equals("tbody", StringComparison.OrdinalIgnoreCase) || t.Equals("tfoot", StringComparison.OrdinalIgnoreCase))
+                {
+                    CloseNode(stack[stack.Count - 1], html, tagStart, stack);
+                }
+                else { break; }
+            }
+        }
+    }
+
+    private static void CloseNode(PmHtmlNode node, string html, int closeStart, List<PmHtmlNode> stack)
+    {
+        int end = Math.Min(Math.Max(closeStart, 0), html.Length);
+        int start = node.ContentStart;
+        if (start < 0) { start = end; }
+        if (start > html.Length) { start = html.Length; }
+        if (end < start) { end = start; }
+        node.InnerHtml = html.Substring(start, end - start);
+        node.InnerText = node.TextBuf.ToString();
+
+        int idx = stack.LastIndexOf(node);
+        if (idx >= 1) { stack.RemoveAt(idx); }
+
+        if (BlockTags.Contains(node.Tag))
+        {
+            AppendRawText("\n", stack);
+        }
+    }
+
+    private static void AppendText(string text, List<PmHtmlNode> stack)
+    {
+        if (string.IsNullOrEmpty(text)) { return; }
+        string decoded = WebUtility.HtmlDecode(text);
+        AppendRawText(decoded, stack);
+    }
+
+    private static void AppendRawText(string text, List<PmHtmlNode> stack)
+    {
+        if (string.IsNullOrEmpty(text)) { return; }
+        for (int i = 0; i < stack.Count; i++)
+        {
+            stack[i].TextBuf.Append(text);
+        }
+    }
+
+    private static void ParseAttributes(string raw, PmHtmlNode node)
+    {
+        if (string.IsNullOrEmpty(raw)) { return; }
+        foreach (Match m in AttrRx.Matches(raw))
+        {
+            string name = m.Groups[1].Value;
+            string val = "";
+            if (m.Groups[2].Success) { val = m.Groups[2].Value; }
+            else if (m.Groups[3].Success) { val = m.Groups[3].Value; }
+            else if (m.Groups[4].Success) { val = m.Groups[4].Value; }
+            node.Attributes[name] = WebUtility.HtmlDecode(val);
+        }
+    }
+}
+'@ -ErrorAction SilentlyContinue
+
 function Set-ThemeWindowChrome {
     # Colors the title bar, window frame, and (via immersive dark mode) the
     # native scrollbars for one top-level window.
@@ -3271,6 +3705,15 @@ function Write-PmDiagnostics {
 function New-PmHtmlDoc {
     param([string]$Content)
     if ([string]::IsNullOrWhiteSpace($Content)) { throw "New-PmHtmlDoc: empty HTML content." }
+    # Built-in tolerant parser first: the MSHTML "HTMLFile" COM document is
+    # blocked on some managed PCs, where the COM object is created but the
+    # first DOM call throws "System.NotSupportedException: Unspecified error"
+    # (that was the eDAC fetch failure).  PmHtmlDoc is pure .NET and always
+    # works; the parsers keep using the same getElementsByTagName / innerText
+    # / getAttribute calls either way.
+    $domType = 'PmHtmlDoc' -as [type]
+    if ($domType) { return [PmHtmlDoc]::Parse($Content) }
+    # Fallback only if the compiled type failed to load: legacy MSHTML COM.
     $doc = New-Object -ComObject "HTMLFile"
     try {
         $doc.IHTMLDocument2_write($Content)
@@ -3284,6 +3727,8 @@ function New-PmHtmlDoc {
 function Remove-PmHtmlDoc {
     param($Doc)
     if ($null -eq $Doc) { return }
+    # PmHtmlDoc documents are plain .NET objects - nothing to release.
+    if ($Doc.GetType().FullName -eq 'PmHtmlDoc') { return }
     try { [System.Runtime.Interopservices.Marshal]::ReleaseComObject($Doc) | Out-Null } catch { }
     [System.GC]::Collect()
     [System.GC]::WaitForPendingFinalizers()

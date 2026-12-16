@@ -183,6 +183,7 @@ The hot paths are compiled once at startup — no install, .NET Framework only:
 | `PmHttp` | fast GET (`GetBytes` / `GetString`, `HttpWebRequest`) | stockroom page 2.6 s → **50 ms**; figure pages ~1 s → **~70 ms** |
 | `PmFigureHtml` | build-time figure-page processing (`Optimize-PmFigureHtmlFile`) | same bytes as the PS optimizer, lower overhead |
 | `PmAtomic` | temp-file + replace writes for every data writer | no half-written Config / CSV / index / HTML |
+| `PmHtmlDoc` | built-in tolerant HTML parser/DOM (replaces the MSHTML `HTMLFile` COM document) | eDAC weekly worksheets, PM checklists and handbook-tree parsing work on managed PCs that block MSHTML — there the COM object is created but its first DOM call throws `NotSupportedException: Unspecified error` |
 
 ```mermaid
 flowchart LR
@@ -729,6 +730,9 @@ The following buttons display an informational dialog and do nothing else:
 - **Historian shows fewer events than expected** — filters persist until cleared. Click **Clear Filters** or run **Debug Dump** to see the raw event count.
 - **A PM checklist is not appearing** — click **Scan Archive**. Canonical files (`ACRONYM_MNO_CHECKNO_YYYY-MM-DD.json`) require a matching `.json`; raw HTML files are parsed on scan.
 - **Check the log first** — `UI.log` in the script directory records every action, warning, and error.
+- **`UI.log` starts with `Build:` and `Self-check:` lines** — the `Build` line shows the exact script path, size, modified time and PowerShell version that is running; `Self-check` lists any missing helper functions or C# types. Paste those lines when reporting a problem: they immediately reveal a stale or truncated `UI-v2.ps1`.
+- **eDAC fetch or PM checklist failed with `NotSupportedException: Unspecified error`** — that was the MSHTML `HTMLFile` COM parser being blocked on a managed PC. HTML now goes through the built-in `PmHtmlDoc` parser (no COM) for eDAC worksheets, PM checklists and handbook trees; `New-PmHtmlDoc` only falls back to MSHTML if the compiled parser failed to load.
+- **Book opens but the right-click copy menu is missing** — the viewer logs `Add-PmGridCopyMenu is not available in this session`; check the `Build:`/`Self-check:` lines in `UI.log` (stale or truncated `UI-v2.ps1`) and re-copy the script.
 
 ---
 
