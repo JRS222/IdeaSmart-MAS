@@ -5166,9 +5166,14 @@ function Show-PmSpreadsheetViewer {
 
     # One decorator for both the initial load and Reload: copy menu, figure
     # links in book columns, double-click/double-right-click to pick figures.
+        # Resolve the copy-menu builder once so the closure below can call it
+        # through a captured scriptblock (functions + dynamic-module scopes can
+        # be picky) and so a missing helper cannot stop the viewer from opening.
+        $fnAddGridCopyMenu = $null
+        try { $fnAddGridCopyMenu = ${function:Add-PmGridCopyMenu} } catch { }
     $spreadDecorator = {
         param($Grid, $SheetName)
-        Add-PmGridCopyMenu -Grid $Grid -ExtraBuilder {
+        $extraMenuBuilder = {
             param($Menu)
             $sep = New-Object System.Windows.Forms.ToolStripSeparator
             [void]$Menu.Items.Add($sep)
@@ -5185,6 +5190,13 @@ function Show-PmSpreadsheetViewer {
                 }
             }.GetNewClosure())
         }.GetNewClosure()
+        $copyMenuFn = $fnAddGridCopyMenu
+        if (-not $copyMenuFn) { try { $copyMenuFn = ${function:Add-PmGridCopyMenu} } catch { } }
+        if ($copyMenuFn) {
+            & $copyMenuFn -Grid $Grid -ExtraBuilder $extraMenuBuilder
+        } else {
+            Write-Log "Parts Room viewer: Add-PmGridCopyMenu is not available in this session — copy menu skipped (see the Self-check line in UI.log)."
+        }
 
         # Figure-bearing cells are styled as links.
         $Grid.Add_CellFormatting({
@@ -5696,13 +5708,18 @@ function Show-PmBookTableViewer {
     # The REF. column is rendered as a link (never shows the .csv suffix);
     # clicking it opens the figure HTML — for the row's own figure with that
     # row highlighted, and for "See Figure x-y" rows the referenced figure.
+        # Resolve the copy-menu builder once so the closure below can call it
+        # through a captured scriptblock (functions + dynamic-module scopes can
+        # be picky) and so a missing helper cannot stop the viewer from opening.
+        $fnAddGridCopyMenu = $null
+        try { $fnAddGridCopyMenu = ${function:Add-PmGridCopyMenu} } catch { }
     $gridDecorator = {
         param($Grid, $SheetName)
         # Attach the book context to the CONTROL itself.  Handlers then read
         # the grid's Tag instead of relying on closure capture, which makes
         # REF clicks work no matter how the window was created.
         $Grid.Tag = @{ BookName = $BookName; BookDir = $bookDir }
-        Add-PmGridCopyMenu -Grid $Grid -ExtraBuilder {
+        $extraMenuBuilder = {
             param($Menu)
             $sep = New-Object System.Windows.Forms.ToolStripSeparator
             [void]$Menu.Items.Add($sep)
@@ -5748,6 +5765,13 @@ function Show-PmBookTableViewer {
                 }
             }.GetNewClosure())
         }.GetNewClosure()
+        $copyMenuFn = $fnAddGridCopyMenu
+        if (-not $copyMenuFn) { try { $copyMenuFn = ${function:Add-PmGridCopyMenu} } catch { } }
+        if ($copyMenuFn) {
+            & $copyMenuFn -Grid $Grid -ExtraBuilder $extraMenuBuilder
+        } else {
+            Write-Log "Book viewer: Add-PmGridCopyMenu is not available in this session — copy menu skipped (see the Self-check line in UI.log)."
+        }
 
         # REF. cells render as links (strip the .csv suffix for display only).
         $Grid.Add_CellFormatting({
@@ -5957,7 +5981,10 @@ function Add-PmSheetTabs {
         $grid.AutoSizeColumnsMode = [System.Windows.Forms.DataGridViewAutoSizeColumnsMode]::DisplayedCells
         $grid.AutoSizeRowsMode = [System.Windows.Forms.DataGridViewAutoSizeRowsMode]::None
 
-        if ($null -ne $GridDecorator) { & $GridDecorator $grid "$($sheet.Name)" }
+        if ($null -ne $GridDecorator) {
+            try { & $GridDecorator $grid "$($sheet.Name)" }
+            catch { Write-Log "Add-PmSheetTabs: grid decorator failed for '$($sheet.Name)': $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+        }
 
         $tab = New-Object System.Windows.Forms.TabPage
         $tab.Text = "$($sheet.Name)"
@@ -17351,12 +17378,19 @@ function Setup-WeeklyWorksheetSubTab {
             Write-Log "eDAC fetch: raw page dumped to $dump"
 
             $summary = New-WorksheetFromHtml -Html $html -Source 'url'
-            $script:wsWorksheet = Get-WeeklyWorksheet -Date $script:wsDatePicker.Value.Date
-            Refresh-WeeklyWorksheetList
-			Refresh-JobLogList
+            # Post-fetch screen refresh is best-effort: the worksheet JSON is
+            # already saved, so a refresh glitch must not turn into "Fetch failed".
+            $refreshErr = ''
+            try { $script:wsWorksheet = Get-WeeklyWorksheet -Date $script:wsDatePicker.Value.Date }
+            catch { $refreshErr = "reload: $($_.Exception.Message)"; Write-Log "eDAC fetch: worksheet reload failed — $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+            try { Refresh-WeeklyWorksheetList }
+            catch { if (-not $refreshErr) { $refreshErr = "list: $($_.Exception.Message)" }; Write-Log "eDAC fetch: worksheet list refresh failed — $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+            try { Refresh-JobLogList }
+            catch { if (-not $refreshErr) { $refreshErr = "job log: $($_.Exception.Message)" }; Write-Log "eDAC fetch: job log refresh failed — $($_.Exception.GetType().Name): $($_.Exception.Message)" }
             Write-Log "Weekly Worksheet: imported $($summary.DatesParsed) date(s), $($summary.TotalRows) total row(s)."
             $msg = "Imported $($summary.DatesParsed) date(s):`r`n" +
                    (($summary.Saved | ForEach-Object { "  $($_.Date) — $($_.Rows) row(s)" }) -join "`r`n")
+            if ($refreshErr) { $msg += "`r`n`r`nWarning: the data was saved, but a screen refresh step failed ($refreshErr). Details are in UI.log." }
             [System.Windows.Forms.MessageBox]::Show($msg, "Fetch Complete", "OK", "Information")
         } catch {
             $ex = $_.Exception
@@ -17369,7 +17403,7 @@ function Setup-WeeklyWorksheetSubTab {
             }
             Flush-PmLog
             [System.Windows.Forms.MessageBox]::Show(
-                "Fetch failed:`r`n$($ex.Message)`r`n`r`nDetails are in UI.log (and any fetched page is in the Debug Dumps folder).",
+                "Fetch failed:`r`n$($ex.GetType().Name): $($ex.Message)`r`n`r`nDetails are in UI.log (and any fetched page is in the Debug Dumps folder).",
                 "Error", "OK", "Error")
         }
     } -Style 'Primary' -Width 160 -Height 32 -TextAlign MiddleCenter
@@ -20201,8 +20235,8 @@ function New-WorksheetFromHtml {
             try {
 				Sync-WorksheetActualTimes -Worksheet $ws -Date $dt
 			} catch {
-				Write-Log "New-WorksheetFromHtml: Sync-WorksheetActualTimes failed for $target — $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
-				throw
+				Write-Log "New-WorksheetFromHtml: Sync-WorksheetActualTimes failed for $target — $($_.Exception.GetType().Name): $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
+				throw "Sync-WorksheetActualTimes failed for ${target}: $($_.Exception.Message)"
 			}
 			try {
                 Update-StandingWorkOrderCacheFromWorksheet -Worksheet $ws -Date $dt
@@ -20217,8 +20251,8 @@ function New-WorksheetFromHtml {
             try {
 				Add-WorksheetPlaceholders -Worksheet $ws -Date $dt
 			} catch {
-				Write-Log "New-WorksheetFromHtml: Add-WorksheetPlaceholders failed for $target — $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
-				throw
+				Write-Log "New-WorksheetFromHtml: Add-WorksheetPlaceholders failed for $target — $($_.Exception.GetType().Name): $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
+				throw "Add-WorksheetPlaceholders failed for ${target}: $($_.Exception.Message)"
 			}
 
             Save-WeeklyWorksheet -Date $dt -Worksheet $ws | Out-Null
@@ -22777,6 +22811,29 @@ function Show-MainForm {
 
 
 # Main execution
+
+# ---- Build / self-check diagnostics -----------------------------------------
+# Logged so a remote UI.log tells us exactly which script copy is running and
+# whether any helper function / compiled class failed to load (e.g. a truncated
+# or stale UI-v2.ps1).
+try {
+    $selfPath = $PSCommandPath
+    if (-not $selfPath) { try { $selfPath = $MyInvocation.MyCommand.Path } catch { } }
+    $selfInfo = if ($selfPath) { Get-Item -LiteralPath $selfPath -ErrorAction SilentlyContinue } else { $null }
+    Write-Log ("Build: script='{0}' bytes={1} modified={2} PS={3} host={4}" -f $selfPath, $(if ($selfInfo) { $selfInfo.Length } else { 0 }), $(if ($selfInfo) { $selfInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { '?' }), $PSVersionTable.PSVersion, $Host.Name)
+    $coreFunctions = @(
+        'Add-PmGridCopyMenu','Set-PmClipboardText','Add-PmSheetTabs','Show-PmBookTableViewer',
+        'Show-PmSpreadsheetViewer','Update-PmPartsBookButtons','Open-PmBookFigure','Get-PmFigureStockInfo',
+        'New-WorksheetFromHtml','Refresh-WeeklyWorksheetList','Refresh-JobLogList','Import-WorksheetJobsToJobLog',
+        'Get-PmBookDatabase','Update-PmBookSearchIndex','Optimize-PmFigureHtmlFile','Update-PartsRoom',
+        'Update-SinglePartsRoomFromUrl','Get-PmSiteChoices','Show-PmSitePicker','Merge-PartsBookSections',
+        'Export-PartsBookFigures','Save-PmConfig','Write-PmTextAtomic','Load-PmMachines'
+    )
+    $coreTypes = @('PmStockroom','PmHttp','PmAtomic','PmFigureHtml','PmSheetBuilder','PmSearchEngine','PmRoomEngine','PmBookMerger','PmRowsBox')
+    $missingFn = @($coreFunctions | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+    $missingTy = @($coreTypes | Where-Object { -not ($_ -as [type]) })
+    Write-Log ("Self-check: missing functions=[{0}]; missing C# types=[{1}]" -f ($missingFn -join ', '), ($missingTy -join ', '))
+} catch { Write-Log "Self-check failed: $($_.Exception.Message)" }
 Show-MainForm
 Write-Log "Application closed"
 # Persist any buffered log lines (Write-Log is now batched).
