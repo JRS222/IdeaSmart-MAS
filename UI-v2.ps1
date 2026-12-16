@@ -3314,6 +3314,59 @@ public class PmHtmlDoc
 }
 '@ -ErrorAction SilentlyContinue
 
+# ---- PmListViewFiller: fast ListView population from row objects ---------------
+# Filling the three Search result grids (up to 3,000 + 3,000 + 2,000 rows) from
+# PowerShell cost ~6 s (creating ListViewItems/SubItems one by one); the same
+# work in C# takes ~10-30 ms.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Management.Automation -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Drawing;
+using System.Management.Automation;
+using System.Windows.Forms;
+
+public class PmListViewFiller
+{
+    // Reads the named properties off each row object (PSCustomObject or .NET
+    // object), builds one ListViewItem per row, sets Tag and greys out rows
+    // whose inStockProp is false.  Returns the number of rows added.
+    public static int Fill(ListView listView, string[] props, string inStockProp, int max, IEnumerable rows)
+    {
+        if (listView == null || rows == null) { return 0; }
+        int added = 0;
+        listView.BeginUpdate();
+        try
+        {
+            listView.Items.Clear();
+            foreach (object o in rows)
+            {
+                if (o == null) { continue; }
+                if (max > 0 && added >= max) { break; }
+                PSObject ps = PSObject.AsPSObject(o);
+                string[] cells = new string[props.Length];
+                for (int c = 0; c < props.Length; c++)
+                {
+                    PSPropertyInfo pi = (props[c] != null) ? ps.Properties[props[c]] : null;
+                    cells[c] = (pi != null && pi.Value != null) ? Convert.ToString(pi.Value) : "";
+                }
+                ListViewItem item = new ListViewItem(cells);
+                if (!string.IsNullOrEmpty(inStockProp))
+                {
+                    PSPropertyInfo ip = ps.Properties[inStockProp];
+                    bool inStock = ip != null && ip.Value != null && Convert.ToBoolean(ip.Value);
+                    if (!inStock) { item.ForeColor = Color.FromArgb(150, 150, 150); }
+                }
+                item.Tag = o;
+                listView.Items.Add(item);
+                added++;
+            }
+        }
+        finally { listView.EndUpdate(); }
+        return added;
+    }
+}
+'@ -ErrorAction SilentlyContinue
+
 function Set-ThemeWindowChrome {
     # Colors the title bar, window frame, and (via immersive dark mode) the
     # native scrollbars for one top-level window.
@@ -7037,8 +7090,31 @@ function Get-PmSearchBookIndex {
 
 function ConvertFrom-PmEngineRow {
     # C# row (11 cols) -> the cross-reference row shape the UI/harness expects.
-    param([string[]]$Row)
+    # -WithSearchMeta adds Kind/InStock/Source in the SAME object build, so
+    # Search-Parts no longer pays 3 Add-Member calls per cross-ref row
+    # (~2 s for the 2,000-row cap; it was the largest warm-search cost).
+    param([string[]]$Row, [switch]$WithSearchMeta)
     $ref = "$($Row[4])" -replace '\.csv$', ''
+    if ($WithSearchMeta) {
+        $qty = 0; [void][int]::TryParse("$($Row[10])", [ref]$qty)
+        return [pscustomobject]@{
+            'Handbook'         = "$($Row[0])"
+            'Book'             = "$($Row[0])"
+            'Section Name'     = "$($Row[1])"
+            'Section Key'      = "$($Row[2])"
+            'NO.'              = "$($Row[3])"
+            'PART DESCRIPTION' = "$($Row[7])"
+            'REF.'             = $ref
+            'STOCK NO.'        = "$($Row[5])"
+            'PART NO.'         = "$($Row[6])"
+            'CAGE'             = "$($Row[8])"
+            'Location'         = "$($Row[9])"
+            'QTY'              = "$($Row[10])"
+            'Kind'             = 'CrossRef'
+            'InStock'          = ($qty -gt 0)
+            'Source'           = "Book: $($Row[0]) / $($Row[1])"
+        }
+    }
     [pscustomobject]@{
         'Handbook'         = "$($Row[0])"
         'Book'             = "$($Row[0])"
@@ -7108,22 +7184,43 @@ function Get-PmSearchIndexTargets {
 }
 
 function Start-PmSearchIndexWarm {
-    # Kick off the C# index load on a background thread.  Safe to call at
-    # startup: until it finishes, searches use the PowerShell index fallback
-    # (same results, slower first press).
+    # Kick off the compiled index loads on background threads.  Safe to call
+    # at startup and again from a search that lands before warm-up finishes:
+    # an engine that is already ready or loading is left alone.  Also builds
+    # BookIndex.tsv for any searchable book that is missing one, so the
+    # compiled search never silently skips a book.
+    $cfgW = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
+    try {
+        if ($cfgW -and $cfgW.Books) {
+            foreach ($book in (Get-SearchableBooks)) {
+                $bp = $cfgW.Books.PSObject.Properties["$book"]
+                if (-not $bp) { continue }
+                $bookDir = Get-PmBookDirectory -BookName "$book" -VolumesToUrlCsvPath "$($bp.Value.VolumesToUrlCsvPath)" -PartsBooksDirectory "$($cfgW.PartsBooksDirectory)"
+                if (-not $bookDir) { continue }
+                $tsv = Join-Path $bookDir 'BookIndex.tsv'
+                if (-not (Test-Path -LiteralPath $tsv)) {
+                    Write-Log "Search index warm: building missing BookIndex.tsv for '$book'"
+                    try { [void](Update-PmBookSearchIndex -BookDir $bookDir -BookName "$book") } catch { Write-Log "Search index warm: build failed for '$book': $($_.Exception.Message)" }
+                }
+            }
+        }
+    } catch { Write-Log "Search index warm: missing-index scan failed: $($_.Exception.Message)" }
+
     try {
         $targets = @(Get-PmSearchIndexTargets)
-        if ($targets.Count -eq 0) { Write-Log "Search index warm: no BookIndex.tsv files yet"; return }
-        $paths = @($targets | ForEach-Object { $_.Tsv })
-        $names = @($targets | ForEach-Object { $_.Book })
-        [PmSearchEngine]::StartWarm([string[]]$paths, [string[]]$names)
-        Write-Log "Search index warm started: $($paths.Count) book(s)"
+        if ($targets.Count -eq 0) {
+            Write-Log "Search index warm: no BookIndex.tsv files yet"
+        } elseif (-not [PmSearchEngine]::IsReady -and ([PmSearchEngine]::BooksTotal -eq 0 -or [PmSearchEngine]::LastError)) {
+            $paths = @($targets | ForEach-Object { $_.Tsv })
+            $names = @($targets | ForEach-Object { $_.Book })
+            [PmSearchEngine]::StartWarm([string[]]$paths, [string[]]$names)
+            Write-Log "Search index warm started: $($paths.Count) book(s)"
+        }
     } catch { Write-Log "Search index warm failed: $($_.Exception.Message)" }
 
     # Parts-room cache (local + Same Day) warms on the same background path.
     try {
         $roomPaths = @(); $roomSites = @(); $roomSame = @()
-        $cfgW = if ($global:PMConfig) { $global:PMConfig } else { $script:config }
         if ($cfgW -and $cfgW.PartsRoomDirectory) {
             foreach ($f in @(Get-ChildItem -Path (Join-Path $cfgW.PartsRoomDirectory '*.csv') -File -ErrorAction SilentlyContinue)) {
                 $roomPaths += $f.FullName; $roomSites += ''; $roomSame += $false
@@ -7137,7 +7234,7 @@ function Start-PmSearchIndexWarm {
                 }
             }
         }
-        if ($roomPaths.Count -gt 0) {
+        if ($roomPaths.Count -gt 0 -and -not [PmRoomEngine]::IsReady -and ([PmRoomEngine]::FilesTotal -eq 0 -or [PmRoomEngine]::LastError)) {
             [PmRoomEngine]::StartWarm([string[]]$roomPaths, [string[]]$roomSites, [bool[]]$roomSame)
             Write-Log "Parts-room warm started: $($roomPaths.Count) file(s)"
         }
@@ -7169,18 +7266,24 @@ function Search-PmBookRows {
         [string]$Description = '',
         [string]$BookFilter = '',
         [string]$SectionFilter = '',
-        [int]$Max = 2000
+        [int]$Max = 2000,
+        [switch]$WithSearchMeta
     )
 
     # C# fast path: compiled index scan (see PmSearchEngine Add-Type block).
     # If the startup warm-up is still running, give it a moment instead of
     # falling back to the slow PowerShell scan.
-    if (-not [PmSearchEngine]::IsReady) { [void][PmSearchEngine]::WaitReady(4000) }
+    if (-not [PmSearchEngine]::IsReady) {
+        # Warm on demand: the startup warm-up may still be running (or was
+        # never started). Waiting here avoids the slow PowerShell scan.
+        try { Start-PmSearchIndexWarm } catch { }
+        [void][PmSearchEngine]::WaitReady(15000)
+    }
     if ([PmSearchEngine]::IsReady) {
         $engineRows = [PmSearchEngine]::Search($NSN, $Oem, $Description, $BookFilter, $SectionFilter, $Max, $false)
         if ($null -ne $engineRows) {
             $fast = New-Object System.Collections.ArrayList
-            foreach ($r in $engineRows) { [void]$fast.Add((ConvertFrom-PmEngineRow -Row $r)) }
+            foreach ($r in $engineRows) { [void]$fast.Add((ConvertFrom-PmEngineRow -Row $r -WithSearchMeta:$WithSearchMeta)) }
             return $fast.ToArray()
         }
     }
@@ -7222,6 +7325,13 @@ function Search-PmBookRows {
                     'Location'         = $(if ($null -ne $iLoc -and $iLoc -ge 0 -and $iLoc -lt $rv.Count) { "$($rv[$iLoc])" } else { '' })
                     'QTY'              = $(if ($null -ne $iQty -and $iQty -ge 0 -and $iQty -lt $rv.Count) { "$($rv[$iQty])" } else { '' })
                 })
+                if ($WithSearchMeta) {
+                    $rowObj = $out[$out.Count - 1]
+                    $rowQty = 0; [void][int]::TryParse("$($rowObj.QTY)", [ref]$rowQty)
+                    $rowObj | Add-Member -NotePropertyName 'Kind'    -NotePropertyValue 'CrossRef' -Force
+                    $rowObj | Add-Member -NotePropertyName 'InStock' -NotePropertyValue ($rowQty -gt 0) -Force
+                    $rowObj | Add-Member -NotePropertyName 'Source'  -NotePropertyValue "Book: $book / $($sec.Name)" -Force
+                }
                 if ($Max -gt 0 -and $out.Count -ge $Max) { return $out.ToArray() }
             }
         }
@@ -7247,6 +7357,10 @@ function Find-PmPartsFigureUsage {
     if ($want.Count -eq 0) { return $out.ToArray() }
 
     # C# fast path: compiled index lookup.
+    if (-not [PmSearchEngine]::IsReady) {
+        try { Start-PmSearchIndexWarm } catch { }
+        [void][PmSearchEngine]::WaitReady(15000)
+    }
     if ([PmSearchEngine]::IsReady) {
         $engineRows = [PmSearchEngine]::FindUsage($PartNumber, $OemNumber, $Max)
         if ($null -ne $engineRows) {
@@ -7298,6 +7412,41 @@ function Find-PmPartsFigureUsage {
     return $out.ToArray()
 }
 
+function Fill-PmSearchListView {
+    # Fills one Search-tab result ListView from row objects, using the named
+    # properties for the columns.  Uses the compiled PmListViewFiller (~10 ms
+    # for 3,000 rows) and falls back to plain PowerShell if it is unavailable.
+    param(
+        $ListView,
+        $Rows,
+        [string[]]$Props,
+        [string]$InStockProp = '',
+        [int]$Max = 0
+    )
+    if ($null -eq $ListView) { return 0 }
+    $filler = 'PmListViewFiller' -as [type]
+    if ($filler) {
+        return [PmListViewFiller]::Fill($ListView, $Props, $InStockProp, $Max, @($Rows))
+    }
+    $ListView.BeginUpdate()
+    try {
+        $ListView.Items.Clear()
+        $added = 0
+        foreach ($r in @($Rows)) {
+            if ($null -eq $r) { continue }
+            if ($Max -gt 0 -and $added -ge $Max) { break }
+            $first = "$($r.($Props[0]))"
+            $item = New-Object System.Windows.Forms.ListViewItem($first)
+            for ($c = 1; $c -lt $Props.Count; $c++) { $item.SubItems.Add("$($r.($Props[$c]))") | Out-Null }
+            $item.Tag = $r
+            if ($InStockProp) { if (-not [bool]$r.$InStockProp) { $item.ForeColor = [System.Drawing.Color]::FromArgb(150,150,150) } }
+            [void]$ListView.Items.Add($item)
+            $added++
+        }
+    } finally { $ListView.EndUpdate() }
+    return $added
+}
+
 function Search-Parts {
     param(
         [string]$NSN,
@@ -7311,6 +7460,25 @@ function Search-Parts {
     )
 
     $results = New-Object System.Collections.ArrayList
+
+    # Make sure the compiled engines are warm before touching the slow PS
+    # fallbacks below.  A search that lands before the startup warm-up ends
+    # used to load 40k parts-room rows with Import-Csv + Add-Member (~43 s)
+    # and scan every book section in PowerShell (~50 s total; 2+ min on slower
+    # PCs).  Starting/waiting for the compiled engines takes a few seconds.
+    if (-not [PmRoomEngine]::IsReady -or -not [PmSearchEngine]::IsReady) {
+        try { Start-PmSearchIndexWarm } catch { }
+        if (-not [PmRoomEngine]::IsReady) {
+            $swRoom = [System.Diagnostics.Stopwatch]::StartNew()
+            [void][PmRoomEngine]::WaitReady(20000)
+            Write-Log ("Search: waited {0} ms for parts-room index — ready={1} rows={2} err='{3}'" -f $swRoom.ElapsedMilliseconds, [PmRoomEngine]::IsReady, [PmRoomEngine]::RowCount, [PmRoomEngine]::LastError)
+        }
+        if (-not [PmSearchEngine]::IsReady) {
+            $swBook = [System.Diagnostics.Stopwatch]::StartNew()
+            [void][PmSearchEngine]::WaitReady(20000)
+            Write-Log ("Search: waited {0} ms for book index — ready={1} rows={2} err='{3}'" -f $swBook.ElapsedMilliseconds, [PmSearchEngine]::IsReady, [PmSearchEngine]::RowCount, [PmSearchEngine]::LastError)
+        }
+    }
 
     # Compiled criteria (shared PmPartMatcher: NSN digits + '*', normalized OEM,
     # token-AND description).  A bare '*' means "no NSN filter" here.
@@ -7409,11 +7577,14 @@ function Search-Parts {
 
     # ---- 3) Cross Reference — every book unless narrowed by Book/Section ----
     if (-not $NoCrossReference) {
-        foreach ($cr in @(Search-PmBookRows -Matcher $matcher -NSN $NSN -Oem $Oem -Description $Description -BookFilter $BookFilter -SectionFilter $SectionFilter -Max $MaxCrossReference)) {
-            $qty = 0; [void][int]::TryParse("$($cr.QTY)", [ref]$qty)
-            $cr | Add-Member -NotePropertyName 'Kind'    -NotePropertyValue 'CrossRef' -Force
-            $cr | Add-Member -NotePropertyName 'InStock' -NotePropertyValue ($qty -gt 0) -Force
-            $cr | Add-Member -NotePropertyName 'Source'  -NotePropertyValue "Book: $($cr.Book) / $($cr.'Section Name')" -Force
+        foreach ($cr in @(Search-PmBookRows -Matcher $matcher -NSN $NSN -Oem $Oem -Description $Description -BookFilter $BookFilter -SectionFilter $SectionFilter -Max $MaxCrossReference -WithSearchMeta)) {
+            if (-not $cr.PSObject.Properties['Kind']) {
+                # PS fallback rows may lack the search metadata — add it here.
+                $qty = 0; [void][int]::TryParse("$($cr.QTY)", [ref]$qty)
+                $cr | Add-Member -NotePropertyName 'Kind'    -NotePropertyValue 'CrossRef' -Force
+                $cr | Add-Member -NotePropertyName 'InStock' -NotePropertyValue ($qty -gt 0) -Force
+                $cr | Add-Member -NotePropertyName 'Source'  -NotePropertyValue "Book: $($cr.Book) / $($cr.'Section Name')" -Force
+            }
             [void]$results.Add($cr)
         }
     }
@@ -21982,6 +22153,10 @@ function Setup-SearchTab {
     # ---------------- Search logic ----------------
     $searchButton.Add_Click({
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($script:searchStatusLabel) {
+            $script:searchStatusLabel.Text = 'Searching… (warming the index if needed)'
+            try { [System.Windows.Forms.Application]::DoEvents() } catch { }
+        }
         $nsnSearch         = $script:textBoxNSN.Text.Trim()
         $oemSearch         = $script:textBoxOEM.Text.Trim()
         $descriptionSearch = $script:textBoxDescription.Text.Trim()
@@ -22011,73 +22186,17 @@ function Setup-SearchTab {
         $crossRows   = @($all | Where-Object { $_.Kind -eq 'CrossRef' })
 
         # ---- Availability ----
-        $script:listViewAvailability.BeginUpdate()
-        try {
-            $script:listViewAvailability.Items.Clear()
-            $added = 0
-            foreach ($r in $availRows) {
-                if ($added -ge 3000) { break }
-                $item = New-Object System.Windows.Forms.ListViewItem("$($r.PartNumber)")
-                $item.SubItems.Add("$($r.Description)") | Out-Null
-                $item.SubItems.Add("$($r.Quantity)")    | Out-Null
-                $item.SubItems.Add("$($r.Usage)")       | Out-Null
-                $item.SubItems.Add("$($r.Location)")    | Out-Null
-                $item.SubItems.Add("$($r.OEM1)")        | Out-Null
-                $item.SubItems.Add("$($r.OEM2)")        | Out-Null
-                $item.SubItems.Add("$($r.OEM3)")        | Out-Null
-                $item.SubItems.Add("$($r.ChangedPart)") | Out-Null
-                $item.Tag = $r
-                if (-not $r.InStock) { $item.ForeColor = [System.Drawing.Color]::FromArgb(150,150,150) }
-                [void]$script:listViewAvailability.Items.Add($item)
-                $added++
-            }
-        } finally { $script:listViewAvailability.EndUpdate() }
+        # ---- Availability ----
+        [void](Fill-PmSearchListView -ListView $script:listViewAvailability -Rows $availRows `
+            -Props @('PartNumber','Description','Quantity','Usage','Location','OEM1','OEM2','OEM3','ChangedPart') -InStockProp 'InStock' -Max 3000)
 
         # ---- Same Day ----
-        $script:listViewSameDayAvailability.BeginUpdate()
-        try {
-            $script:listViewSameDayAvailability.Items.Clear()
-            $added = 0
-            foreach ($r in $sameDayRows) {
-                if ($added -ge 3000) { break }
-                $item = New-Object System.Windows.Forms.ListViewItem("$($r.PartNumber)")
-                $item.SubItems.Add("$($r.Description)") | Out-Null
-                $item.SubItems.Add("$($r.Quantity)")    | Out-Null
-                $item.SubItems.Add("$($r.Usage)")       | Out-Null
-                $item.SubItems.Add("$($r.Location)")    | Out-Null
-                $item.SubItems.Add("$($r.OEM1)")        | Out-Null
-                $item.SubItems.Add("$($r.OEM2)")        | Out-Null
-                $item.SubItems.Add("$($r.OEM3)")        | Out-Null
-                $item.SubItems.Add("$($r.SiteName)")    | Out-Null
-                $item.Tag = $r
-                if (-not $r.InStock) { $item.ForeColor = [System.Drawing.Color]::FromArgb(150,150,150) }
-                [void]$script:listViewSameDayAvailability.Items.Add($item)
-                $added++
-            }
-        } finally { $script:listViewSameDayAvailability.EndUpdate() }
+        [void](Fill-PmSearchListView -ListView $script:listViewSameDayAvailability -Rows $sameDayRows `
+            -Props @('PartNumber','Description','Quantity','Usage','Location','OEM1','OEM2','OEM3','SiteName') -InStockProp 'InStock' -Max 3000)
 
         # ---- Cross Reference ----
-        $script:listViewCrossRef.BeginUpdate()
-        try {
-            $script:listViewCrossRef.Items.Clear()
-            $added = 0
-            foreach ($r in $crossRows) {
-                if ($added -ge 2000) { break }
-                $item = New-Object System.Windows.Forms.ListViewItem("$($r.Book)")
-                $item.SubItems.Add("$($r.'Section Name')")      | Out-Null
-                $item.SubItems.Add("$($r.'NO.')")               | Out-Null
-                $item.SubItems.Add("$($r.'PART DESCRIPTION')")  | Out-Null
-                $item.SubItems.Add("$($r.'REF.')")              | Out-Null
-                $item.SubItems.Add("$($r.'STOCK NO.')")         | Out-Null
-                $item.SubItems.Add("$($r.'PART NO.')")          | Out-Null
-                $item.SubItems.Add("$($r.'CAGE')")              | Out-Null
-                $item.SubItems.Add("$($r.Location)")            | Out-Null
-                $item.SubItems.Add("$($r.QTY)")                 | Out-Null
-                $item.Tag = $r
-                [void]$script:listViewCrossRef.Items.Add($item)
-                $added++
-            }
-        } finally { $script:listViewCrossRef.EndUpdate() }
+        [void](Fill-PmSearchListView -ListView $script:listViewCrossRef -Rows $crossRows `
+            -Props @('Book','Section Name','NO.','PART DESCRIPTION','REF.','STOCK NO.','PART NO.','CAGE','Location','QTY') -Max 2000)
 
         $script:openFiguresButton.Enabled = ($script:listViewCrossRef.Items.Count -gt 0)
         $script:takePartOutButton.Enabled = ($script:listViewAvailability.Items.Count -gt 0 -or $script:listViewSameDayAvailability.Items.Count -gt 0)
@@ -22090,7 +22209,8 @@ function Setup-SearchTab {
             $script:searchStatusLabel.Text = ("{0} result(s) — local {1}, same-day {2}, cross-ref {3} — {4} ms — {5} — {6}" -f `
                 $all.Count, $availRows.Count, $sameDayRows.Count, $crossRows.Count, $sw.ElapsedMilliseconds, (Get-Date).ToString('HH:mm:ss'), $idxNote)
         }
-        Write-Log "Search complete."
+        $idxNoteLog = if ([PmSearchEngine]::IsReady) { "C# index ($([PmSearchEngine]::RowCount) rows)" } else { 'PS fallback' }
+        Write-Log ("Search complete: {0} result(s) (local {1}, same-day {2}, cross-ref {3}) in {4} ms — {5}" -f $all.Count, $availRows.Count, $sameDayRows.Count, $crossRows.Count, $sw.ElapsedMilliseconds, $idxNoteLog)
     })
 
     # Enter in any filter box runs the search (no need to reach for the button).

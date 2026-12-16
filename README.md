@@ -208,6 +208,23 @@ Measured on this 18-book install (fresh PowerShell 5.1 process, real data):
 | Where-used lookup | 22 ms (already indexed) | **22 ms** |
 | Build one book's index (`MS-141`, 1,608 rows) | (part of the 25 s session cost) | **7 ms** |
 
+**Search with many results (fourth pass)** — the examples below are on this 18-book install
+(86,632 index rows + 43,684 parts-room rows), measured after the warm-up fix:
+
+| Operation | Before | After |
+|---|---|---|
+| First search in a session (`3*9`, 17,910 results — engines not warmed yet) | **50.3 s** (PS fallback: `Import-Csv` + `Add-Member` over 40k room rows ≈ 43 s) | **3.6 s** (engines start/wait on demand) |
+| Warm `Search-Parts` for `3*9` (17,910 results) | 3.5-4.2 s (Add-Member ×3 over 2,000 cross rows ≈ 2 s) | **1.8 s** |
+| Click → results shown in the three Search grids | **10.4 s** (6.9 s building 8,000 ListView rows in PowerShell) | **2.9 s** (`PmListViewFiller`, ~10 ms/3,000 rows) |
+
+What changed: `Search-Parts` / `Search-PmBookRows` / `Find-PmPartsFigureUsage` now start (and
+wait up to 20 s for) the compiled engines when the startup warm-up hasn't finished, instead of
+falling back to the PowerShell loaders; `Start-PmSearchIndexWarm` also builds `BookIndex.tsv`
+for any searchable book that is missing one; cross-ref rows carry `Kind`/`InStock`/`Source`
+from one conversion (no per-row `Add-Member`); and the three Search grids are filled by the
+compiled `PmListViewFiller`. Result counts and ListView contents are unchanged.
+The Search status line shows `C# index (N rows)` when the compiled engines answered, or
+`PS fallback (index warming)` when the fallback was used.
 `BookIndex.tsv` is written by `Update-PmBookSearchIndex` (Parts Book Creator and Update
 Parts Books); if it is absent the PowerShell index path still answers the search
 correctly (just slower for that session).
@@ -738,6 +755,7 @@ The following buttons display an informational dialog and do nothing else:
 - **Historian shows fewer events than expected** — filters persist until cleared. Click **Clear Filters** or run **Debug Dump** to see the raw event count.
 - **A PM checklist is not appearing** — click **Scan Archive**. Canonical files (`ACRONYM_MNO_CHECKNO_YYYY-MM-DD.json`) require a matching `.json`; raw HTML files are parsed on scan.
 - **Check the log first** — `UI.log` in the script directory records every action, warning, and error.
+- **Search feels slow / took minutes** — fixed: a search that lands before the background index warm-up finishes now starts/waits for the compiled engines instead of loading the parts room with the PowerShell fallback (~43 s for 40k rows). After pulling the latest `UI-v2.ps1`, a first `3*9` wildcard should return in a few seconds and the Search status line should read `C# index (… rows)`. If it still shows `PS fallback (index warming)`, look in `UI.log` for `Search: waited … for parts-room index` / `for book index` (they include `ready=` and the engine `err=` text) and send those lines.
 - **`UI.log` starts with `Build:` and `Self-check:` lines** — the `Build` line shows the exact script path, size, modified time and PowerShell version that is running; `Self-check` lists any missing helper functions or C# types. Paste those lines when reporting a problem: they immediately reveal a stale or truncated `UI-v2.ps1`. The `Function scope: hoisted N script function(s) to global` line confirms the closure-scope hoist ran (see *How to launch*).
 - **eDAC fetch or PM checklist failed with `NotSupportedException: Unspecified error`** — that was the MSHTML `HTMLFile` COM parser being blocked on a managed PC. HTML now goes through the built-in `PmHtmlDoc` parser (no COM) for eDAC worksheets, PM checklists and handbook trees; `New-PmHtmlDoc` only falls back to MSHTML if the compiled parser failed to load.
 - **Book opens but the right-click copy menu is missing** — the viewer logs `Add-PmGridCopyMenu is not available in this session`; check the `Build:`/`Self-check:` lines in `UI.log` (stale or truncated `UI-v2.ps1`) and re-copy the script.
