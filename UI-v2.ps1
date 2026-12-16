@@ -3690,7 +3690,8 @@ function Write-PmDiagnostics {
     Write-Log "Parts Room CSVs: $($prCsv.Count) -> $(($prCsv | ForEach-Object { "$($_.Name) ($([Math]::Round($_.Length/1KB)) KB)" }) -join '; ')"
     Write-Log "eDAC URL configured: $(-not [string]::IsNullOrWhiteSpace("$($cfg.WorkTracking.eDacUrl)"))"
     Write-Log "eMARS: origin='$($cfg.WorkTracking.EmarsOrigin)' site='$($cfg.WorkTracking.EmarsSite)' subsite='$($cfg.WorkTracking.EmarsSubsite)' user='$($cfg.WorkTracking.EmarsUser)'"
-    Write-Log "Jobs: $(@(Get-Jobs).Count) ; Breaks: $(@(Get-Breaks).Count) ; Historian: $(@(Get-HistorianEvents).Count)"
+    $diagJobs = Get-Jobs; $diagBreaks = Get-Breaks; $diagHist = Get-HistorianEvents
+    Write-Log "Jobs: $(@($diagJobs).Count) ; Breaks: $(@($diagBreaks).Count) ; Historian: $(@($diagHist).Count)"
     $wsDir = "$($cfg.WorkTracking.WeeklyWorksheetsDirectory)"
     Write-Log "Worksheet dir: '$wsDir' exists=$(Test-Path $wsDir) files=$(@(Get-ChildItem $wsDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count)"
     $pmDir = "$($cfg.WorkTracking.PmChecklistsDirectory)"
@@ -6798,12 +6799,12 @@ function New-PmContextMenuItem {
                 $sel = $Lv.SelectedItems
                 if ($sel.Count -gt 0) { [void](Set-PmClipboardText -Text "$($sel[0].SubItems[$col].Text)") }
             } catch { }
-        })
+        }.GetNewClosure())
     } elseif ($Def.Script) {
         $mi.Add_Click({
             try { & $Def.Script $Lv }
             catch { Write-Log "Context menu action failed: $($_.Exception.Message)" }
-        })
+        }.GetNewClosure())
     }
     [void]$ParentMenu.Items.Add($mi)
 }
@@ -15137,7 +15138,9 @@ function Test-MissedBreaksForDate {
 function Get-TodaysJobHours {
     $today = (Get-Date).ToString("yyyy-MM-dd")
     $total = 0.0
-    foreach ($job in @(Get-Jobs)) {
+    $todaysJobs = Get-Jobs
+    if ($null -eq $todaysJobs) { return 0.0 }
+    foreach ($job in @($todaysJobs)) {
         if ($null -eq $job) { continue }
         $jd = ''
         if ($job.createdAt) {
@@ -15606,10 +15609,17 @@ function Show-BreakEditor {
 function Get-JobById {
     param([string]$JobId)
     if ([string]::IsNullOrWhiteSpace($JobId)) { return $null }
+    # NOTE: Get-Jobs returns its array with "return ,$array", so callers must
+    # assign it first ($jobs = Get-Jobs); @(Get-Jobs) would wrap the whole
+    # array in another array and the id compare would never match (with 1 job
+    # the stringification happened to work, with 2+ jobs it failed).
     if ($script:wtJobs) {
         foreach ($j in @($script:wtJobs)) { if ("$($j.id)" -eq $JobId) { return $j } }
     }
-    foreach ($j in @(Get-Jobs)) { if ("$($j.id)" -eq $JobId) { return $j } }
+    $allJobs = Get-Jobs
+    if ($null -ne $allJobs) {
+        foreach ($j in @($allJobs)) { if ("$($j.id)" -eq $JobId) { return $j } }
+    }
     return $null
 }
 
@@ -16473,7 +16483,8 @@ function Setup-JobLogSubTab {
         Refresh-WorkBudget
         Write-Log "Break removed via context menu: $breakId"
     }
-    $rmBreakBtn.Add_Click({ & $doRemoveBreak $script:breaksListView })
+    $lvBreaksRef = $script:breaksListView
+    $rmBreakBtn.Add_Click({ & $doRemoveBreak $lvBreaksRef }.GetNewClosure())
 	
     $script:breaksListView.Add_MouseClick({
         param($sender, $e)
@@ -16534,7 +16545,7 @@ function Setup-JobLogSubTab {
         Refresh-BreaksList
         Refresh-WorkBudget
     }
-    $script:breaksListView.Add_DoubleClick({ & $doEditBreak $script:breaksListView })
+    $script:breaksListView.Add_DoubleClick({ & $doEditBreak $lvBreaksRef }.GetNewClosure())
 
     Add-PmListViewContextMenu -ListView $script:breaksListView -Items @(
         @{ Text = 'Edit Break';  Script = $doEditBreak },
@@ -16596,9 +16607,10 @@ function Setup-JobLogSubTab {
         Refresh-JobLogList
         Refresh-WorkBudget
     }
+    $lvJobLogRef = $script:jobLogListView
     $script:jobLogListView.Add_DoubleClick({
-        & $doEditJob $script:jobLogListView
-    })
+        try { & $doEditJob $lvJobLogRef } catch { try { Write-Log "JobLog double-click error: $($_.Exception.Message)" } catch { } }
+    }.GetNewClosure())
 
     # Right-click menu: edit / delete / copy
     $doDeleteJob = {
@@ -18028,7 +18040,8 @@ CANCEL — Do not send yet.
         Save-WeeklyWorksheet -Date $script:wsDatePicker.Value.Date -Worksheet $script:wsWorksheet | Out-Null
         Refresh-WeeklyWorksheetList
     }
-    $script:wsListView.Add_DoubleClick({ & $doEditRow $script:wsListView })
+    $lvWsRef = $script:wsListView
+    $script:wsListView.Add_DoubleClick({ & $doEditRow $lvWsRef }.GetNewClosure())
 
     $doClearRow = {
         param($Lv)
@@ -18124,6 +18137,8 @@ function Resolve-PmHistorianContext {
     if (-not $script:pmHistPartIndex)  { $script:pmHistPartIndex  = @{} }
 
     $scanBooks = if ($Books.Count -gt 0) { @($Books) } else { @(Get-SearchableBooks) }
+    # Get-SearchableBooks returns a preserved array: unwrap it defensively.
+    if ($scanBooks.Count -eq 1 -and $scanBooks[0] -is [array]) { $scanBooks = @($scanBooks[0]) }
 
     foreach ($book in $scanBooks) {
         # Prefer the book's own configured Volumes path so the folder resolves
@@ -23255,7 +23270,41 @@ function Show-MainForm {
 }
 
 
+function Initialize-PmGlobalFunctions {
+    # .GetNewClosure() scriptblocks run in a dynamic module.  When the script is
+    # launched interactively (".\UI-v2.ps1" / -Command "& ...") instead of with
+    # -File, that module resolves COMMANDS from the global scope, so script-scope
+    # functions disappear inside closures ("The term 'Get-JobById' is not
+    # recognized", "Write-Log is not recognized", ...).  Exporting every function
+    # defined in this script to the global scope makes closures behave the same
+    # under every launch method.  Returns the number of functions hoisted.
+    param([string]$ScriptPath = '')
+    if (-not $ScriptPath) {
+        try { $ScriptPath = $PSCommandPath } catch { }
+        if (-not $ScriptPath) { try { $ScriptPath = $MyInvocation.MyCommand.Path } catch { } }
+    }
+    $hoisted = 0
+    foreach ($fi in @(Get-ChildItem -Path function: -ErrorAction SilentlyContinue)) {
+        $src = ''
+        try { if ($fi.ScriptBlock -and $fi.ScriptBlock.File) { $src = "$($fi.ScriptBlock.File)" } } catch { }
+        if (-not $src) { continue }
+        $same = ($src -eq $ScriptPath)
+        if (-not $same) { try { $same = ((Resolve-Path -LiteralPath $src -ErrorAction SilentlyContinue).Path -eq (Resolve-Path -LiteralPath $ScriptPath -ErrorAction SilentlyContinue).Path) } catch { } }
+        if (-not $same) { continue }
+        try {
+            Set-Item -Path ("function:global:" + $fi.Name) -Value $fi.ScriptBlock -Force -ErrorAction Stop
+            $hoisted++
+        } catch { }
+    }
+    return $hoisted
+}
+
 # Main execution
+
+# Export script functions to the global scope so .GetNewClosure() closures
+# resolve them even when the script was launched interactively.
+$pmHoistedFunctions = 0
+try { $pmHoistedFunctions = Initialize-PmGlobalFunctions } catch { }
 
 # ---- Build / self-check diagnostics -----------------------------------------
 # Logged so a remote UI.log tells us exactly which script copy is running and
@@ -23278,6 +23327,7 @@ try {
     $missingFn = @($coreFunctions | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
     $missingTy = @($coreTypes | Where-Object { -not ($_ -as [type]) })
     Write-Log ("Self-check: missing functions=[{0}]; missing C# types=[{1}]" -f ($missingFn -join ', '), ($missingTy -join ', '))
+    Write-Log ("Function scope: hoisted {0} script function(s) to global (closures work under any launch method)" -f $pmHoistedFunctions)
 } catch { Write-Log "Self-check failed: $($_.Exception.Message)" }
 Show-MainForm
 Write-Log "Application closed"

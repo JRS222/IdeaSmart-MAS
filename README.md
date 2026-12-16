@@ -334,7 +334,7 @@ features still need the real intranet).
 
 ## Requirements
 
-- **Windows** with PowerShell (Windows PowerShell 5.1 or PowerShell 7)
+- **Windows** with Windows PowerShell 5.1 (recommended — the script is built and tested on 5.1; see *How to launch* below)
 - **Microsoft Excel** installed (parts-room workbooks and parts books are built via Excel COM automation)
 - **USPS intranet access** for the download features (MTSC / eMARS / eDAC pages)
 
@@ -344,7 +344,15 @@ features still need the real intranet).
 
 ### Step 1: First Launch
 
-Right-click `UI-Script.ps1` and choose **Run with PowerShell**.
+**How to launch (recommended)** — run it with `-File`:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\to\UI-v2.ps1"
+```
+
+A shortcut or `.cmd` with that command works well.  (Right-click → **Run with PowerShell** does the same thing on most machines; on this branch the script is `UI-v2.ps1`, not `UI-Script.ps1`.)
+
+Typing `.\UI-v2.ps1` at a PowerShell prompt (or `& "…\UI-v2.ps1"`, interactive launch) also works now: at startup the script exports its helper functions to the global scope (logged as `Function scope: hoisted N script function(s) to global …`), because `.GetNewClosure()` closures only resolve script-scope functions by name when the script is run with `-File` or dot-sourced.  Without that hoist, interactive launch produced "The term 'Get-JobById' / 'Write-Log' / 'Add-PmGridCopyMenu' is not recognized" inside timer, context-menu and viewer closures.
 
 If no `Config.json` exists yet, the **Installation Setup** wizard opens automatically. It will:
 
@@ -730,9 +738,11 @@ The following buttons display an informational dialog and do nothing else:
 - **Historian shows fewer events than expected** — filters persist until cleared. Click **Clear Filters** or run **Debug Dump** to see the raw event count.
 - **A PM checklist is not appearing** — click **Scan Archive**. Canonical files (`ACRONYM_MNO_CHECKNO_YYYY-MM-DD.json`) require a matching `.json`; raw HTML files are parsed on scan.
 - **Check the log first** — `UI.log` in the script directory records every action, warning, and error.
-- **`UI.log` starts with `Build:` and `Self-check:` lines** — the `Build` line shows the exact script path, size, modified time and PowerShell version that is running; `Self-check` lists any missing helper functions or C# types. Paste those lines when reporting a problem: they immediately reveal a stale or truncated `UI-v2.ps1`.
+- **`UI.log` starts with `Build:` and `Self-check:` lines** — the `Build` line shows the exact script path, size, modified time and PowerShell version that is running; `Self-check` lists any missing helper functions or C# types. Paste those lines when reporting a problem: they immediately reveal a stale or truncated `UI-v2.ps1`. The `Function scope: hoisted N script function(s) to global` line confirms the closure-scope hoist ran (see *How to launch*).
 - **eDAC fetch or PM checklist failed with `NotSupportedException: Unspecified error`** — that was the MSHTML `HTMLFile` COM parser being blocked on a managed PC. HTML now goes through the built-in `PmHtmlDoc` parser (no COM) for eDAC worksheets, PM checklists and handbook trees; `New-PmHtmlDoc` only falls back to MSHTML if the compiled parser failed to load.
 - **Book opens but the right-click copy menu is missing** — the viewer logs `Add-PmGridCopyMenu is not available in this session`; check the `Build:`/`Self-check:` lines in `UI.log` (stale or truncated `UI-v2.ps1`) and re-copy the script.
+- **"The term `Get-JobById` / `Write-Log` / `Add-PmGridCopyMenu` is not recognized" inside a timer, menu or viewer handler** — the script was launched interactively instead of with `-File`; see *How to launch*. The startup hoist (`Function scope: hoisted …`) fixes closures under any launch method. **Recommended:** start it with `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "…\UI-v2.ps1"`.
+- **Job Log timer click does nothing / timer window won't open, or "Context menu action failed: The expression after '&' in a pipeline element produced an object that was not valid"** — fixed: context-menu and double-click handlers now capture their action scriptblock / ListView references (previously lost when the click fired), and `Get-JobById` now handles the preserved-array return from `Get-Jobs` (it failed whenever `Jobs.json` held 2+ jobs and the in-memory cache was empty). Pull the latest `UI-v2.ps1`.
 
 ---
 
