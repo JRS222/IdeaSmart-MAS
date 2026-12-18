@@ -16088,7 +16088,7 @@ function Show-JobTimerForm {
             if ($state -eq 'running')  { Pause-JobTimer  -JobId $JobId }
             elseif ($state -eq 'paused') { Resume-JobTimer -JobId $JobId }
             & $refreshDisplay
-        } catch { Write-Log "Job timer pause/resume error: $($_.Exception.Message)" }
+        } catch { try { Write-Log "Job timer pause/resume error: $($_.Exception.Message)" } catch { } }
     }.GetNewClosure())
 
     $finishBtn.Add_Click({
@@ -16107,7 +16107,7 @@ function Show-JobTimerForm {
             if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             Finish-JobTimer -JobId $JobId
             & $refreshDisplay
-        } catch { Write-Log "Job timer finish error: $($_.Exception.Message)" }
+        } catch { try { Write-Log "Job timer finish error: $($_.Exception.Message)" } catch { } }
     }.GetNewClosure())
 
     $resetBtn.Add_Click({
@@ -16120,7 +16120,7 @@ function Show-JobTimerForm {
             if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             Reset-JobTimer -JobId $JobId
             & $refreshDisplay
-        } catch { Write-Log "Job timer reset error: $($_.Exception.Message)" }
+        } catch { try { Write-Log "Job timer reset error: $($_.Exception.Message)" } catch { } }
     }.GetNewClosure())
 
     $cancelTimerBtn.Add_Click({
@@ -16133,13 +16133,22 @@ function Show-JobTimerForm {
             if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             Reset-JobTimer -JobId $JobId
             & $refreshDisplay
-        } catch { Write-Log "Job timer cancel error: $($_.Exception.Message)" }
+        } catch { try { Write-Log "Job timer cancel error: $($_.Exception.Message)" } catch { } }
     }.GetNewClosure())
 
     $timer.Add_Tick({
         try { & $refreshDisplay }
-        catch { Write-Log "Job timer display error: $($_.Exception.Message)" }
+        catch {
+            # Stop ticking after the first failure: retrying every 500 ms used to
+            # flood the console / UI.log when the handler could not resolve its
+            # commands, and an unguarded Write-Log in this catch made it worse.
+            try { $timer.Stop() } catch { }
+            try { Write-Log "Job timer display error: $($_.Exception.Message)" } catch { }
+        }
     }.GetNewClosure())
+
+
+
     $timer.Start()
 
     $form.Add_FormClosing({
@@ -16153,9 +16162,16 @@ function Show-JobTimerForm {
     }.GetNewClosure())
 
     $script:jobTimerForms[$JobId] = $form
-    & $refreshDisplay
+    try { & $refreshDisplay } catch { try { Write-Log "Job timer display error: $($_.Exception.Message)" } catch { } }
     Apply-UiTheme -Root $form
-    $form.Show()
+    if (-not $form.IsDisposed) {
+        try { $form.Show() } catch { try { Write-Log "Job timer window error: $($_.Exception.Message)" } catch { } }
+    } else {
+        try { if ($script:jobTimerForms[$JobId] -eq $form) { [void]$script:jobTimerForms.Remove($JobId) } } catch { }
+    }
+
+
+
 }
 
 function Get-JobHours {
@@ -16496,7 +16512,7 @@ function Setup-JobLogSubTab {
 			Write-Log "Job timer column clicked: id=$jobId"
 			Show-JobTimerForm -JobId $jobId
         } catch {
-            Write-Log "Job timer column click error: $($_.Exception.Message)"
+            try { Write-Log "Job timer column click error: $($_.Exception.Message)" } catch { }
         }
     })
 
