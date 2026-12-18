@@ -3745,10 +3745,23 @@ function Write-PmDiagnostics {
     Write-Log "eMARS: origin='$($cfg.WorkTracking.EmarsOrigin)' site='$($cfg.WorkTracking.EmarsSite)' subsite='$($cfg.WorkTracking.EmarsSubsite)' user='$($cfg.WorkTracking.EmarsUser)'"
     $diagJobs = Get-Jobs; $diagBreaks = Get-Breaks; $diagHist = Get-HistorianEvents
     Write-Log "Jobs: $(@($diagJobs).Count) ; Breaks: $(@($diagBreaks).Count) ; Historian: $(@($diagHist).Count)"
-    $wsDir = "$($cfg.WorkTracking.WeeklyWorksheetsDirectory)"
-    Write-Log "Worksheet dir: '$wsDir' exists=$(Test-Path $wsDir) files=$(@(Get-ChildItem $wsDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count)"
-    $pmDir = "$($cfg.WorkTracking.PmChecklistsDirectory)"
-    Write-Log "PM archive dir: '$pmDir' exists=$(Test-Path $pmDir) json=$(@(Get-ChildItem $pmDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count)"
+    # Resolve relative Work Tracking dirs against the data root (the config
+    # stores them relative, e.g. "Work Tracking/PM Checklists"; testing the
+    # raw value against CWD used to report exists=False for real folders).
+    $resolveDir = {
+        param($rel)
+        $r = "$rel"
+        if ([string]::IsNullOrWhiteSpace($r)) { return '' }
+        if ([System.IO.Path]::IsPathRooted($r)) { return $r }
+        return (Join-Path "$($cfg.RootDirectory)" $r)
+    }
+    $wsDir = & $resolveDir $cfg.WorkTracking.WeeklyWorksheetsDirectory
+    Write-Log "Worksheet dir: '$wsDir' exists=$(if ($wsDir) { Test-Path $wsDir } else { $false }) files=$(if ($wsDir) { @(Get-ChildItem $wsDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count } else { 0 })"
+    $pmDir = & $resolveDir $cfg.WorkTracking.PmChecklistsDirectory
+    Write-Log "PM archive dir: '$pmDir' exists=$(if ($pmDir) { Test-Path $pmDir } else { $false }) json=$(if ($pmDir) { @(Get-ChildItem $pmDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count } else { 0 })"
+    $ptDir = & $resolveDir $cfg.WorkTracking.PaperTemplatesDirectory
+    if (-not $ptDir -and $cfg.RootDirectory) { $ptDir = Join-Path "$($cfg.RootDirectory)" 'Work Tracking\Paper Templates' }
+    Write-Log "Paper templates dir: '$ptDir' exists=$(if ($ptDir) { Test-Path $ptDir } else { $false }) html=$(if ($ptDir) { @(Get-ChildItem $ptDir -Filter '*.html' -File -ErrorAction SilentlyContinue).Count } else { 0 })"
     Write-Log "===== END DIAGNOSTICS ====="
     Flush-PmLog
 }
@@ -23445,6 +23458,10 @@ function Get-PaperTemplateData {
     $tech = ''
     if ($cfg -and $cfg.WorkTracking) { $tech = "$($cfg.WorkTracking.TechnicianName)".Trim() }
 
+    # Configured break / non-work schedule (Startup, Paid Break 1, Lunch, ...).
+    $breakSchedule = @()
+    try { $breakSchedule = @(Get-ConfiguredBreakSchedule) } catch { Write-Log "Paper template: break schedule unavailable - $($_.Exception.Message)" }
+
     $warnings = @()
     if ($null -eq $ws) { $warnings += "No worksheet saved for $($date.ToString('yyyy-MM-dd'))." }
     if ($pmEntries.Count -eq 0) { $warnings += 'No PM checklists for this date.' }
@@ -23458,6 +23475,7 @@ function Get-PaperTemplateData {
         LongDate        = $date.ToString('dddd, MMMM d, yyyy')
         SiteName        = $siteName
         Technician      = $tech
+        BreakSchedule   = @($breakSchedule)
         HasWorksheet    = ($null -ne $ws)
         WorksheetPath   = $(if ($ws) { Get-WeeklyWorksheetPath -Date $date } else { '' })
         PMs             = @($pmEntries.ToArray())
@@ -23478,6 +23496,7 @@ function New-PaperTemplateHtml {
         [switch]$IncludeSteps,
         [int]$ReactiveRows = 7,
         [int]$NewWorkOrderRows = 7,
+        [int]$BreakRows = -1,
         [DateTime]$GeneratedAt = (Get-Date)
     )
 
@@ -23486,6 +23505,16 @@ function New-PaperTemplateHtml {
     if ($NewWorkOrderRows -lt 0) { $NewWorkOrderRows = 0 }
     if ($ReactiveRows -gt 20) { $ReactiveRows = 20 }
     if ($NewWorkOrderRows -gt 20) { $NewWorkOrderRows = 20 }
+
+    # Break / non-work-time rows: default = the configured break schedule
+    # (Startup, Paid Break 1, Lunch, Wash-up (lunch), Paid Break 2,
+    #  Wash-up (end), Paperwork); -BreakRows overrides the count.
+    $breakSchedule = @()
+    if ($Data.PSObject.Properties['BreakSchedule'] -and $Data.BreakSchedule) { $breakSchedule = @($Data.BreakSchedule) }
+    if ($breakSchedule.Count -eq 0) { try { $breakSchedule = @(Get-ConfiguredBreakSchedule) } catch { $breakSchedule = @() } }
+    if ($BreakRows -lt 0) { $BreakRows = $breakSchedule.Count }
+    if ($BreakRows -lt 0) { $BreakRows = 0 }
+    if ($BreakRows -gt 20) { $BreakRows = 20 }
 
     $enc = { param($s) [System.Net.WebUtility]::HtmlEncode("$s") }
     $encLines = {
@@ -23531,6 +23560,7 @@ tr.steps-row td { border-top: none; padding-top: 0; }
 .pm-foot { font-size: 8.5pt; color: #333; margin: 1px 0 2px; }
 .sub { color: #555; font-size: 8pt; margin-top: 1px; }
 table.fill-table td { height: 0.5in; }
+table.breaks td { height: 0.46in; }
 .notes-box { border: 1px solid #666; height: 1.25in; margin: 3px 0 8px; padding: 4px; }
 .rule { border-bottom: 1px solid #ccc; height: 0.28in; }
 .empty { font-size: 9pt; color: #555; font-style: italic; margin: 2px 0 6px; }
@@ -23709,11 +23739,32 @@ table.fill-table td { height: 0.5in; }
     }
     [void]$sb.AppendLine('</tbody></table>')
 
+    # ---- breaks / non-work time (blank) ------------------------------------------
+    if ($BreakRows -gt 0) {
+        [void]$sb.AppendLine("<h2>Breaks / Non-Work Time <span class=""cnt"">(write in times; enter in Breaks later)</span></h2>")
+        [void]$sb.AppendLine('<table class="grid breaks">')
+        [void]$sb.AppendLine('<thead><tr><th class="num" style="width:0.25in">#</th><th style="width:1.55in">Break</th><th style="width:0.65in">Start</th><th style="width:0.65in">End</th><th class="num" style="width:0.5in">Min</th><th>Notes</th></tr></thead>')
+        [void]$sb.AppendLine('<tbody>')
+        for ($r = 1; $r -le $BreakRows; $r++) {
+            $labelHtml = '&nbsp;'
+            $schedIdx = $r - 1
+            if ($schedIdx -lt $breakSchedule.Count) {
+                $bs = $breakSchedule[$schedIdx]
+                $labelHtml = (& $enc "$($bs.Type)")
+                $defMin = 0.0
+                try { $defMin = [double]$bs.DefaultMinutes } catch { }
+                if ($defMin -gt 0) { $labelHtml += '<div class="sub">' + (& $enc "$defMin min default") + '</div>' }
+            }
+            [void]$sb.AppendLine("<tr class=""break-row""><td class=""num"">$r</td><td>$labelHtml</td><td>&nbsp;</td><td>&nbsp;</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
+        }
+        [void]$sb.AppendLine('</tbody></table>')
+    }
+
     # ---- notes -------------------------------------------------------------------
     [void]$sb.AppendLine('<h2>Notes</h2>')
     [void]$sb.AppendLine('<div class="notes-box"><div class="rule"></div><div class="rule"></div><div class="rule"></div><div class="rule"></div></div>')
 
-    [void]$sb.AppendLine("<div class=""foot"">Paper template generated $(& $enc $genText) by Parts Management System &nbsp;|&nbsp; PMs: $includedPm of $pmTotal &nbsp;|&nbsp; tasks selected: $selectedTaskCount &nbsp;|&nbsp; worksheet work orders: $($wos.Count) &nbsp;|&nbsp; reactive rows: $ReactiveRows &nbsp;|&nbsp; new work-order rows: $NewWorkOrderRows</div>")
+    [void]$sb.AppendLine("<div class=""foot"">Paper template generated $(& $enc $genText) by Parts Management System &nbsp;|&nbsp; PMs: $includedPm of $pmTotal &nbsp;|&nbsp; tasks selected: $selectedTaskCount &nbsp;|&nbsp; worksheet work orders: $($wos.Count) &nbsp;|&nbsp; break rows: $BreakRows &nbsp;|&nbsp; reactive rows: $ReactiveRows &nbsp;|&nbsp; new work-order rows: $NewWorkOrderRows</div>")
     [void]$sb.AppendLine('</div>')
     [void]$sb.AppendLine('</body>')
     [void]$sb.AppendLine('</html>')
@@ -23729,12 +23780,13 @@ function New-PaperTemplateFile {
         [switch]$IncludeSteps,
         [int]$ReactiveRows = 7,
         [int]$NewWorkOrderRows = 7,
+        [int]$BreakRows = -1,
         [string]$OutputDirectory = '',
         [switch]$NoOpen
     )
 
     $data = Get-PaperTemplateData -Date $Date
-    $html = New-PaperTemplateHtml -Data $data -SelectedTasks $SelectedTasks -IncludeSteps:$IncludeSteps -ReactiveRows $ReactiveRows -NewWorkOrderRows $NewWorkOrderRows
+    $html = New-PaperTemplateHtml -Data $data -SelectedTasks $SelectedTasks -IncludeSteps:$IncludeSteps -BreakRows $BreakRows -ReactiveRows $ReactiveRows -NewWorkOrderRows $NewWorkOrderRows
 
     $dir = if ($OutputDirectory) { $OutputDirectory } else { Get-PaperTemplateDirectory }
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -23752,8 +23804,8 @@ function New-PaperTemplateFile {
 function Show-PaperTemplateDialog {
     # Actions-tab entry point.  Lets the user pick the day, choose which PM
     # tasks they intend to complete today, toggle printing task steps, and set
-    # the number of blank reactive-call / new-work-order rows.  Returns the
-    # generated HTML path, or $null on cancel.  (Headless: returns the form.)
+    # how many break / reactive-call / new-work-order rows to print.  Returns
+    # the generated HTML path, or $null on cancel.  (Headless: returns the form.)
     param([DateTime]$Date = [DateTime]::MinValue)
 
     $suggested = (Get-Date).Date
@@ -23761,10 +23813,18 @@ function Show-PaperTemplateDialog {
     elseif ($script:pmDatePicker) { $suggested = $script:pmDatePicker.Value.Date }
     elseif ($script:wsDatePicker) { $suggested = $script:wsDatePicker.Value.Date }
 
+    # Default "Breaks to show" = the configured break / non-work schedule
+    # (Startup, Paid Break 1, Lunch, Wash-up (lunch), Paid Break 2,
+    #  Wash-up (end), Paperwork).  Fall back to 4 when nothing is configured.
+    $defaultBreaks = 0
+    try { $defaultBreaks = @(Get-ConfiguredBreakSchedule).Count } catch { $defaultBreaks = 0 }
+    if ($defaultBreaks -le 0) { $defaultBreaks = 4 }
+    if ($defaultBreaks -gt 20) { $defaultBreaks = 20 }
+
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Create Paper Template'
-    $form.Size = New-Object System.Drawing.Size(1040, 740)
-    $form.MinimumSize = New-Object System.Drawing.Size(840, 580)
+    $form.Size = New-Object System.Drawing.Size(1080, 760)
+    $form.MinimumSize = New-Object System.Drawing.Size(960, 620)
     $form.StartPosition = 'CenterParent'
     $form.FormBorderStyle = 'Sizable'
     $form.MaximizeBox = $false
@@ -23772,6 +23832,7 @@ function Show-PaperTemplateDialog {
     $form.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
     $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $form.Tag = $null
+    $clientW = $form.ClientSize.Width
 
     # ---- result list (Fill) ------------------------------------------------------
     $lvTasks = New-Object System.Windows.Forms.ListView
@@ -23786,10 +23847,10 @@ function Show-PaperTemplateDialog {
     Set-ListViewStyle -ListView $lvTasks
     $form.Controls.Add($lvTasks)
 
-    # ---- bottom bar --------------------------------------------------------------
+    # ---- bottom bar: options row + action row ------------------------------------
     $btnBar = New-Object System.Windows.Forms.Panel
     $btnBar.Dock = 'Bottom'
-    $btnBar.Height = 104
+    $btnBar.Height = 100
     $form.Controls.Add($btnBar)
 
     $chkSteps = New-Object System.Windows.Forms.CheckBox
@@ -23797,73 +23858,68 @@ function Show-PaperTemplateDialog {
     $chkSteps.Checked = $true
     $chkSteps.AutoSize = $true
     $chkSteps.Location = New-Object System.Drawing.Point(12, 10)
+    $chkSteps.Tag = 'steps'
     $btnBar.Controls.Add($chkSteps)
+
+    $lblBreaks = New-Object System.Windows.Forms.Label
+    $lblBreaks.Text = "Breaks to show:"
+    $lblBreaks.AutoSize = $true
+    $lblBreaks.Location = New-Object System.Drawing.Point(316, 12)
+    $btnBar.Controls.Add($lblBreaks)
+
+    $numBreaks = New-Object System.Windows.Forms.NumericUpDown
+    $numBreaks.Minimum = 0
+    $numBreaks.Maximum = 20
+    $numBreaks.Value = $defaultBreaks
+    $numBreaks.Location = New-Object System.Drawing.Point(410, 8)
+    $numBreaks.Size = New-Object System.Drawing.Size(70, 24)
+    $numBreaks.Tag = 'breaks'
+    $btnBar.Controls.Add($numBreaks)
 
     $lblReactive = New-Object System.Windows.Forms.Label
     $lblReactive.Text = "Reactive call rows:"
     $lblReactive.AutoSize = $true
-    $lblReactive.Location = New-Object System.Drawing.Point(340, 12)
+    $lblReactive.Location = New-Object System.Drawing.Point(492, 12)
     $btnBar.Controls.Add($lblReactive)
 
     $numReactive = New-Object System.Windows.Forms.NumericUpDown
     $numReactive.Minimum = 0
     $numReactive.Maximum = 20
     $numReactive.Value = 7
-    $numReactive.Location = New-Object System.Drawing.Point(460, 8)
-    $numReactive.Size = New-Object System.Drawing.Size(52, 24)
+    $numReactive.Location = New-Object System.Drawing.Point(608, 8)
+    $numReactive.Size = New-Object System.Drawing.Size(70, 24)
+    $numReactive.Tag = 'reactive'
     $btnBar.Controls.Add($numReactive)
 
     $lblNewWo = New-Object System.Windows.Forms.Label
     $lblNewWo.Text = "New work-order rows:"
     $lblNewWo.AutoSize = $true
-    $lblNewWo.Location = New-Object System.Drawing.Point(532, 12)
+    $lblNewWo.Location = New-Object System.Drawing.Point(690, 12)
     $btnBar.Controls.Add($lblNewWo)
 
     $numNewWo = New-Object System.Windows.Forms.NumericUpDown
     $numNewWo.Minimum = 0
     $numNewWo.Maximum = 20
     $numNewWo.Value = 7
-    $numNewWo.Location = New-Object System.Drawing.Point(665, 8)
-    $numNewWo.Size = New-Object System.Drawing.Size(52, 24)
+    $numNewWo.Location = New-Object System.Drawing.Point(822, 8)
+    $numNewWo.Size = New-Object System.Drawing.Size(70, 24)
+    $numNewWo.Tag = 'newwO'
     $btnBar.Controls.Add($numNewWo)
-
-    $btnAllTasks = New-Object System.Windows.Forms.Button
-    $btnAllTasks.Text = "Check All Tasks"
-    $btnAllTasks.Size = New-Object System.Drawing.Size(130, 28)
-    $btnAllTasks.Location = New-Object System.Drawing.Point(742, 6)
-    $btnAllTasks.Anchor = 'Top,Right'
-    $btnAllTasks.FlatStyle = 'Flat'
-    $btnAllTasks.FlatAppearance.BorderSize = 0
-    $btnAllTasks.BackColor = [System.Drawing.Color]::FromArgb(52,152,219)
-    $btnAllTasks.ForeColor = [System.Drawing.Color]::White
-    $btnAllTasks.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
-    $btnAllTasks.Cursor = 'Hand'
-    $btnBar.Controls.Add($btnAllTasks)
-
-    $btnNoTasks = New-Object System.Windows.Forms.Button
-    $btnNoTasks.Text = "Clear All Tasks"
-    $btnNoTasks.Size = New-Object System.Drawing.Size(130, 28)
-    $btnNoTasks.Location = New-Object System.Drawing.Point(880, 6)
-    $btnNoTasks.Anchor = 'Top,Right'
-    $btnNoTasks.FlatStyle = 'Flat'
-    $btnNoTasks.FlatAppearance.BorderSize = 0
-    $btnNoTasks.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
-    $btnNoTasks.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
-    $btnNoTasks.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
-    $btnNoTasks.Cursor = 'Hand'
-    $btnBar.Controls.Add($btnNoTasks)
 
     $lblPick = New-Object System.Windows.Forms.Label
     $lblPick.Text = ""
     $lblPick.AutoSize = $true
-    $lblPick.Location = New-Object System.Drawing.Point(12, 58)
+    $lblPick.Location = New-Object System.Drawing.Point(12, 62)
     $lblPick.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
     $btnBar.Controls.Add($lblPick)
 
+    # Action buttons on the second row, right-aligned (anchored so they stay
+    # visible when the dialog is resized or the desktop is narrow).
+    $actY = 54
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = "Cancel"
     $btnCancel.Size = New-Object System.Drawing.Size(90, 32)
-    $btnCancel.Location = New-Object System.Drawing.Point(930, 50)
+    $btnCancel.Location = New-Object System.Drawing.Point(($clientW - 102), $actY)
     $btnCancel.Anchor = 'Top,Right'
     $btnCancel.FlatStyle = 'Flat'
     $btnCancel.FlatAppearance.BorderSize = 0
@@ -23871,12 +23927,13 @@ function Show-PaperTemplateDialog {
     $btnCancel.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
     $btnCancel.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $btnCancel.Cursor = 'Hand'
+    $btnCancel.Tag = 'cancel'
     $btnBar.Controls.Add($btnCancel)
 
     $btnCreate = New-Object System.Windows.Forms.Button
     $btnCreate.Text = "Create && Open Template"
     $btnCreate.Size = New-Object System.Drawing.Size(190, 32)
-    $btnCreate.Location = New-Object System.Drawing.Point(730, 50)
+    $btnCreate.Location = New-Object System.Drawing.Point(($clientW - 300), $actY)
     $btnCreate.Anchor = 'Top,Right'
     $btnCreate.FlatStyle = 'Flat'
     $btnCreate.FlatAppearance.BorderSize = 0
@@ -23884,12 +23941,41 @@ function Show-PaperTemplateDialog {
     $btnCreate.ForeColor = [System.Drawing.Color]::White
     $btnCreate.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $btnCreate.Cursor = 'Hand'
+    $btnCreate.Tag = 'create'
     $btnBar.Controls.Add($btnCreate)
+
+    $btnAllTasks = New-Object System.Windows.Forms.Button
+    $btnAllTasks.Text = "Check All Tasks"
+    $btnAllTasks.Size = New-Object System.Drawing.Size(130, 32)
+    $btnAllTasks.Location = New-Object System.Drawing.Point(($clientW - 440), $actY)
+    $btnAllTasks.Anchor = 'Top,Right'
+    $btnAllTasks.FlatStyle = 'Flat'
+    $btnAllTasks.FlatAppearance.BorderSize = 0
+    $btnAllTasks.BackColor = [System.Drawing.Color]::FromArgb(52,152,219)
+    $btnAllTasks.ForeColor = [System.Drawing.Color]::White
+    $btnAllTasks.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $btnAllTasks.Cursor = 'Hand'
+    $btnAllTasks.Tag = 'all'
+    $btnBar.Controls.Add($btnAllTasks)
+
+    $btnNoTasks = New-Object System.Windows.Forms.Button
+    $btnNoTasks.Text = "Clear All Tasks"
+    $btnNoTasks.Size = New-Object System.Drawing.Size(130, 32)
+    $btnNoTasks.Location = New-Object System.Drawing.Point(($clientW - 578), $actY)
+    $btnNoTasks.Anchor = 'Top,Right'
+    $btnNoTasks.FlatStyle = 'Flat'
+    $btnNoTasks.FlatAppearance.BorderSize = 0
+    $btnNoTasks.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $btnNoTasks.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $btnNoTasks.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $btnNoTasks.Cursor = 'Hand'
+    $btnNoTasks.Tag = 'none'
+    $btnBar.Controls.Add($btnNoTasks)
 
     # ---- top bar -----------------------------------------------------------------
     $topBar = New-Object System.Windows.Forms.Panel
     $topBar.Dock = 'Top'
-    $topBar.Height = 106
+    $topBar.Height = 120
     $topBar.BackColor = [System.Drawing.Color]::White
     $topBar.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 0)
 
@@ -23898,13 +23984,14 @@ function Show-PaperTemplateDialog {
     $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
     $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
     $lblTitle.AutoSize = $true
-    $lblTitle.Location = New-Object System.Drawing.Point(12, 8)
+    $lblTitle.Location = New-Object System.Drawing.Point(12, 6)
     $topBar.Controls.Add($lblTitle)
 
     $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = "Uses the worksheet work orders and PM checklists for the day. Uncheck PMs/tasks you are not doing today; eMARS pending tasks start checked."
-    $lblHint.Location = New-Object System.Drawing.Point(12, 32)
-    $lblHint.Size = New-Object System.Drawing.Size(1000, 20)
+    $lblHint.Text = "Uses the day's worksheet work orders + PM checklists. Uncheck PMs/tasks you won't do; eMARS pending tasks start checked."
+    $lblHint.Location = New-Object System.Drawing.Point(12, 30)
+    $lblHint.Size = New-Object System.Drawing.Size(($clientW - 24), 18)
+    $lblHint.Anchor = 'Top,Left,Right'
     $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(110,120,135)
     $topBar.Controls.Add($lblHint)
 
@@ -23912,29 +23999,42 @@ function Show-PaperTemplateDialog {
     $lblDate.Text = "Date:"
     $lblDate.AutoSize = $true
     $lblDate.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
-    $lblDate.Location = New-Object System.Drawing.Point(12, 62)
+    $lblDate.Location = New-Object System.Drawing.Point(12, 58)
     $topBar.Controls.Add($lblDate)
 
     $dtpDate = New-Object System.Windows.Forms.DateTimePicker
     $dtpDate.Format = [System.Windows.Forms.DateTimePickerFormat]::Custom
     $dtpDate.CustomFormat = 'yyyy-MM-dd'
     $dtpDate.Value = $suggested
-    $dtpDate.Location = New-Object System.Drawing.Point(58, 58)
+    $dtpDate.Location = New-Object System.Drawing.Point(58, 54)
     $dtpDate.Size = New-Object System.Drawing.Size(120, 24)
     $topBar.Controls.Add($dtpDate)
 
     $lblStatus = New-Object System.Windows.Forms.Label
     $lblStatus.Text = ""
-    $lblStatus.Location = New-Object System.Drawing.Point(196, 62)
-    $lblStatus.Size = New-Object System.Drawing.Size(830, 20)
+    $lblStatus.Location = New-Object System.Drawing.Point(196, 58)
+    $lblStatus.Size = New-Object System.Drawing.Size(($clientW - 208), 18)
+    $lblStatus.Anchor = 'Top,Left,Right'
+    $lblStatus.AutoEllipsis = $true
     $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
     $lblStatus.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $topBar.Controls.Add($lblStatus)
 
+    $lblWarn = New-Object System.Windows.Forms.Label
+    $lblWarn.Text = ""
+    $lblWarn.Location = New-Object System.Drawing.Point(196, 78)
+    $lblWarn.Size = New-Object System.Drawing.Size(($clientW - 208), 18)
+    $lblWarn.Anchor = 'Top,Left,Right'
+    $lblWarn.AutoEllipsis = $true
+    $lblWarn.ForeColor = [System.Drawing.Color]::FromArgb(176,102,0)
+    $lblWarn.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Italic)
+    $topBar.Controls.Add($lblWarn)
+
     $lblFootNote = New-Object System.Windows.Forms.Label
-    $lblFootNote.Text = "Blank rows for reactive calls and new work orders are added automatically; worksheet work orders are always included."
-    $lblFootNote.Location = New-Object System.Drawing.Point(12, 82)
-    $lblFootNote.Size = New-Object System.Drawing.Size(1000, 18)
+    $lblFootNote.Text = "Worksheet work orders are always included; blank rows are added for breaks, reactive calls and new work orders."
+    $lblFootNote.Location = New-Object System.Drawing.Point(12, 100)
+    $lblFootNote.Size = New-Object System.Drawing.Size(($clientW - 24), 16)
+    $lblFootNote.Anchor = 'Top,Left,Right'
     $lblFootNote.ForeColor = [System.Drawing.Color]::FromArgb(120,130,145)
     $topBar.Controls.Add($lblFootNote)
 
@@ -23942,10 +24042,13 @@ function Show-PaperTemplateDialog {
 
     # ---- state + behaviour -------------------------------------------------------
     $state = @{
-        Suppress  = $false
-        Data      = $null
-        PMItems   = @{}
-        TaskItems = New-Object System.Collections.ArrayList
+        Suppress         = $false
+        Data             = $null
+        PMItems          = @{}
+        TaskItems        = New-Object System.Collections.ArrayList
+        PendingPMKey     = ''
+        PendingPMValue   = $false
+        PendingParentKey = ''
     }
 
     $updateSummary = {
@@ -23957,7 +24060,7 @@ function Show-PaperTemplateDialog {
                 try { $mins += [int]$ti.Task.EstTimeMin } catch { }
             }
         }
-        $lblPick.Text = "Selected: $pmN PM(s), $taskN task(s), est. $mins min  -  unchecked PMs are left off the template."
+        $lblPick.Text = "Selected: $pmN PM(s), $taskN task(s), est. $mins min"
     }.GetNewClosure()
 
     $refreshList = {
@@ -23967,6 +24070,10 @@ function Show-PaperTemplateDialog {
             try {
                 $lvTasks.Items.Clear()
                 $state.PMItems = @{}
+                $state.TaskItems = New-Object System.Collections.ArrayList
+                $state.PendingPMKey = ''
+                $state.PendingPMValue = $false
+                $state.PendingParentKey = ''
                 $state.TaskItems = New-Object System.Collections.ArrayList
                 $date = $dtpDate.Value.Date
                 $data = Get-PaperTemplateData -Date $date
@@ -23987,10 +24094,12 @@ function Show-PaperTemplateDialog {
                     $pi.SubItems.Add($(if ([double]$pm.EstHours -gt 0) { "$($pm.EstHours) h" } else { '' })) | Out-Null
                     $pi.SubItems.Add($(if ($pm.HasEmarsResult) { 'eMARS result' } else { 'no result' })) | Out-Null
                     $pi.Tag = @{ Kind = 'PM'; Key = $pm.Key; PM = $pm }
-                    $pi.Checked = $true
                     $pi.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
                     $pi.BackColor = [System.Drawing.Color]::FromArgb(240,244,248)
+                    # Add first, then set Checked: setting Checked on a pre-add
+                    # ListViewItem is unreliable once the control has a handle.
                     [void]$lvTasks.Items.Add($pi)
+                    $pi.Checked = $true
                     $state.PMItems[$pm.Key] = $pi
 
                     foreach ($t in @($pm.Tasks)) {
@@ -24003,8 +24112,8 @@ function Show-PaperTemplateDialog {
                         if ($t.PSObject.Properties['Status']) { $stTxt = "$($t.Status)".Trim() }
                         $ti.SubItems.Add($stTxt) | Out-Null
                         $ti.Tag = @{ Kind = 'Task'; Key = $pm.Key; ItemNo = "$($t.ItemNo)"; Task = $t }
-                        $ti.Checked = (@($pm.DefaultSelected) -contains "$($t.ItemNo)")
                         [void]$lvTasks.Items.Add($ti)
+                        $ti.Checked = (@($pm.DefaultSelected) -contains "$($t.ItemNo)")
                         [void]$state.TaskItems.Add([pscustomobject]@{ Key = $pm.Key; Item = $ti; Task = $t })
                     }
                 }
@@ -24012,17 +24121,48 @@ function Show-PaperTemplateDialog {
 
             $pmWith = @($data.PMs | Where-Object { $_.HasEmarsResult }).Count
             $pmNo   = @($data.PMs | Where-Object { -not $_.HasEmarsResult }).Count
-            $warn = ''
-            if (@($data.Warnings).Count -gt 0) { $warn = '  ' + (@($data.Warnings) -join ' ') }
-            $lblStatus.Text = ("{0}: {1} PM(s) ({2} with eMARS result, {3} without), {4} worksheet work order(s).{5}" -f $date.ToString('yyyy-MM-dd'), @($data.PMs).Count, $pmWith, $pmNo, @($data.WorkOrders).Count, $warn)
+            $lblStatus.Text = ("{0}: {1} PM(s) ({2} with eMARS result, {3} without), {4} worksheet work order(s)." -f $date.ToString('yyyy-MM-dd'), @($data.PMs).Count, $pmWith, $pmNo, @($data.WorkOrders).Count)
+            $lblWarn.Text = (@($data.Warnings) -join '   ')
         } catch {
             Write-Log "Paper template dialog: refresh failed - $($_.Exception.Message)"
             $lblStatus.Text = "Could not read the day's worksheet / PM archive: $($_.Exception.Message)"
+            $lblWarn.Text = ''
         } finally {
             $state.Suppress = $false
         }
         & $updateSummary
     }.GetNewClosure()
+
+    # Cross-item checkbox updates inside an ItemChecked event fail in WinForms:
+    # while the event is in flight the ListView items are temporarily detached
+    # (Index = -1 / Items.IndexOf() = -1), so setting a sibling item's Checked
+    # throws "InvalidArgument=Value of '-1' is not valid for 'index'".
+    # The event handler only records what changed; this dialog-scope timer
+    # applies the parent/child sync on the next message pump, outside the event.
+    $syncTimer = New-Object System.Windows.Forms.Timer
+    $syncTimer.Interval = 25
+    $syncTimer.Add_Tick({
+        try { $syncTimer.Stop() } catch { }
+        $state.Suppress = $true
+        try {
+            if ($state.PendingPMKey) {
+                $pk = $state.PendingPMKey
+                $pv = [bool]$state.PendingPMValue
+                $state.PendingPMKey = ''
+                $state.PendingPMValue = $false
+                foreach ($ti in $state.TaskItems) {
+                    if ($ti.Key -eq $pk) { try { $ti.Item.Checked = $pv } catch { } }
+                }
+            }
+            if ($state.PendingParentKey) {
+                $ck = $state.PendingParentKey
+                $state.PendingParentKey = ''
+                $parent = $state.PMItems[$ck]
+                if ($parent -and -not $parent.Checked) { try { $parent.Checked = $true } catch { } }
+            }
+        } finally { $state.Suppress = $false }
+        & $updateSummary
+    }.GetNewClosure())
 
     $lvTasks.Add_ItemChecked({
         param($s, $e)
@@ -24031,18 +24171,17 @@ function Show-PaperTemplateDialog {
         if ($null -eq $item) { return }
         $tag = $item.Tag
         if ($null -eq $tag) { return }
+        $want = [bool]$item.Checked
         if ($tag.Kind -eq 'PM') {
-            $state.Suppress = $true
-            try {
-                foreach ($ti in $state.TaskItems) {
-                    if ($ti.Key -eq $tag.Key) { $ti.Item.Checked = [bool]$item.Checked }
-                }
-            } finally { $state.Suppress = $false }
-        } elseif ($tag.Kind -eq 'Task' -and $item.Checked) {
+            $state.PendingPMKey = $tag.Key
+            $state.PendingPMValue = $want
+            $state.PendingParentKey = ''
+            try { if (-not $syncTimer.Enabled) { $syncTimer.Start() } } catch { }
+        } elseif ($tag.Kind -eq 'Task' -and $want) {
             $parent = $state.PMItems[$tag.Key]
             if ($parent -and -not $parent.Checked) {
-                $state.Suppress = $true
-                try { $parent.Checked = $true } finally { $state.Suppress = $false }
+                $state.PendingParentKey = $tag.Key
+                try { if (-not $syncTimer.Enabled) { $syncTimer.Start() } } catch { }
             }
         }
         & $updateSummary
@@ -24051,8 +24190,8 @@ function Show-PaperTemplateDialog {
     $btnAllTasks.Add_Click({
         $state.Suppress = $true
         try {
-            foreach ($key in @($state.PMItems.Keys)) { $state.PMItems[$key].Checked = $true }
-            foreach ($ti in $state.TaskItems) { $ti.Item.Checked = $true }
+            foreach ($key in @($state.PMItems.Keys)) { try { $state.PMItems[$key].Checked = $true } catch { } }
+            foreach ($ti in $state.TaskItems) { try { $ti.Item.Checked = $true } catch { } }
         } finally { $state.Suppress = $false }
         & $updateSummary
     }.GetNewClosure())
@@ -24060,9 +24199,13 @@ function Show-PaperTemplateDialog {
     $btnNoTasks.Add_Click({
         $state.Suppress = $true
         try {
-            foreach ($ti in $state.TaskItems) { $ti.Item.Checked = $false }
+            foreach ($ti in $state.TaskItems) { try { $ti.Item.Checked = $false } catch { } }
         } finally { $state.Suppress = $false }
         & $updateSummary
+    }.GetNewClosure())
+
+    $form.Add_FormClosed({
+        try { $syncTimer.Stop(); $syncTimer.Dispose() } catch { }
     }.GetNewClosure())
 
     $dtpDate.Add_ValueChanged({ & $refreshList }.GetNewClosure())
@@ -24097,9 +24240,9 @@ function Show-PaperTemplateDialog {
             $selMap[$pm.Key] = $items
         }
         try {
-            $path = New-PaperTemplateFile -Date $date -SelectedTasks $selMap -IncludeSteps:$chkSteps.Checked -ReactiveRows ([int]$numReactive.Value) -NewWorkOrderRows ([int]$numNewWo.Value)
+            $path = New-PaperTemplateFile -Date $date -SelectedTasks $selMap -IncludeSteps:$chkSteps.Checked -BreakRows ([int]$numBreaks.Value) -ReactiveRows ([int]$numReactive.Value) -NewWorkOrderRows ([int]$numNewWo.Value)
             $form.Tag = $path
-            Write-Log "Paper template created: $path (PMs included: $($selMap.Count), reactive rows: $([int]$numReactive.Value), new work-order rows: $([int]$numNewWo.Value), steps=$($chkSteps.Checked))"
+            Write-Log "Paper template created: $path (PMs included: $($selMap.Count), break rows: $([int]$numBreaks.Value), reactive rows: $([int]$numReactive.Value), new work-order rows: $([int]$numNewWo.Value), steps=$($chkSteps.Checked))"
             if (-not $global:PM_HEADLESS) {
                 [System.Windows.Forms.MessageBox]::Show(
                     "Paper template created:`r`n$path`r`n`r`nIt has been opened in your default browser - use Print (or Ctrl+P) to print it, then fill it in by hand and enter the items in the app later.",
@@ -24119,6 +24262,7 @@ function Show-PaperTemplateDialog {
     [void]$form.ShowDialog()
     return $form.Tag
 }
+
 
 
 function Show-MainForm {
