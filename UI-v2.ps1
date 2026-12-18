@@ -4260,6 +4260,7 @@ function New-DefaultConfigObject {
             WeeklyWorksheetsDirectory  = 'Work Tracking/Weekly Worksheets'
             PmChecklistsDirectory      = 'Work Tracking/PM Checklists'
             ReportsDirectory           = 'Work Tracking/Reports'
+            PaperTemplatesDirectory    = 'Work Tracking/Paper Templates'
             eDacUrl                    = ''
             EmarsOrigin                = $(if ($script:pmDefaultServerBase) { $script:pmDefaultServerBase } else { 'http://emarssu3.eng.usps.gov' })
             EmarsUser                  = ''
@@ -13649,6 +13650,7 @@ function ConvertFrom-EmarsChecklistXml {
             BypassCode      = $bypassCodes
             DueDate         = $dueDate
             InstructionText = $instText
+            Status          = $rowStatus
             InstructionHtml = $instHtml
         }
     }
@@ -23204,6 +23206,905 @@ if ($configUpdated) {
 ################################################################################
 
 # Function to create and show the main form
+################################################################################
+# Paper Template - printable daily field form (Actions tab)
+#
+# Some days there is no time to track every little thing in the app.  This
+# builds a one-click printable form from what is already populated:
+#   - PM checklists: worksheet PM rows (RowType A/B/PM) plus archived PM
+#     machines for the day, linked to their eMARS checklist result (tasks).
+#     The user picks which tasks they intend to complete today (eMARS pending
+#     tasks are preselected; PM-tab selections win when present) and whether
+#     to print the task steps/instructions.
+#   - Work orders: worksheet work-order rows (RowType W).
+#   - Blank rows for reactive calls and for new work orders to be created.
+# The HTML is print-styled (letter) and opens in the default browser.
+################################################################################
+
+function Get-PaperTemplateDirectory {
+    $cfg = if ($script:config) { $script:config } else { $config }
+    if (-not $cfg) { return (Join-Path (Get-Location).Path 'Work Tracking\Paper Templates') }
+    $rel = ''
+    if ($cfg.WorkTracking) { $rel = "$($cfg.WorkTracking.PaperTemplatesDirectory)" }
+    if ([string]::IsNullOrWhiteSpace($rel)) { return (Join-Path $cfg.RootDirectory 'Work Tracking\Paper Templates') }
+    if ([System.IO.Path]::IsPathRooted($rel)) { return $rel }
+    return (Join-Path $cfg.RootDirectory $rel)
+}
+
+function Find-PaperTemplatePmMachine {
+    # Finds the archived PM checklist machine (the eMARS result) matching a
+    # worksheet PM row / a date.  Order: same checklist date -> same checklist
+    # number (worksheet Reg-WO) -> most recent checklist for that machine.
+    param([object[]]$Machines, [string]$Acronym, [string]$Equipment, [DateTime]$Date, [string]$WorkOrderNo = '')
+
+    $acr = "$Acronym".Trim().ToUpper()
+    if (-not $acr) { return $null }
+    $normEq = {
+        param($s)
+        $t = "$s".Trim()
+        $n = 0
+        if ([int]::TryParse($t, [ref]$n)) { return "$n" }
+        return $t.ToUpper()
+    }
+    $eqN = & $normEq $Equipment
+
+    $cands = @()
+    foreach ($m in @($Machines)) {
+        if ($null -eq $m) { continue }
+        if ("$($m.Acronym)".Trim().ToUpper() -ne $acr) { continue }
+        if ("$(& $normEq $m.Mno)" -ne $eqN) { continue }
+        $cands += $m
+    }
+    if ($cands.Count -eq 0) { return $null }
+
+    foreach ($m in $cands) {
+        if ($m.SortDate -and ($m.SortDate.Date -eq $Date.Date)) { return $m }
+    }
+    $wo = "$WorkOrderNo".Trim()
+    if ($wo) {
+        foreach ($m in $cands) { if ("$($m.ChecklistNo)".Trim() -eq $wo) { return $m } }
+    }
+    $sorted = @($cands | Sort-Object -Property SortDate -Descending)
+    return $sorted[0]
+}
+
+function Get-PaperTemplateDefaultTaskSelection {
+    # Default task selection for a PM checklist result:
+    #   1) if the PM tab has saved task selections for this checklist -> use them
+    #   2) else if eMARS stored task statuses -> select the pending tasks
+    #   3) else -> select every task
+    param($Machine, [object[]]$Tasks)
+
+    $sel = New-Object System.Collections.ArrayList
+    $tasks = @($Tasks)
+    if ($tasks.Count -eq 0) { return ,$sel.ToArray() }
+
+    if ($Machine) {
+        try {
+            $sess = Get-PmSession -Machine $Machine
+            if ($sess -and $sess.Selections -and $sess.Selections.Count -gt 0) {
+                foreach ($t in $tasks) {
+                    $e = $sess.Selections["$($t.ItemNo)"]
+                    if ($e -and $e.Selected) { [void]$sel.Add("$($t.ItemNo)") }
+                }
+                return ,$sel.ToArray()
+            }
+        } catch { }
+    }
+
+    $hasStatus = $false
+    foreach ($t in $tasks) {
+        if ($t.PSObject.Properties['Status'] -and -not [string]::IsNullOrWhiteSpace("$($t.Status)")) { $hasStatus = $true; break }
+    }
+    foreach ($t in $tasks) {
+        $st = ''
+        if ($t.PSObject.Properties['Status']) { $st = "$($t.Status)".Trim().ToLower() }
+        if ((-not $hasStatus) -or [string]::IsNullOrWhiteSpace($st) -or $st -eq 'pending') { [void]$sel.Add("$($t.ItemNo)") }
+    }
+    return ,$sel.ToArray()
+}
+
+function Get-PaperTemplateData {
+    # Collects everything the paper template needs for one day.
+    # Writes nothing - safe to call from the dialog while the user changes date.
+    param([DateTime]$Date = (Get-Date))
+
+    $date = $Date.Date
+    $ws = Get-WeeklyWorksheet -Date $date
+    $rows = @()
+    if ($ws -and $ws.Rows) { $rows = @($ws.Rows) }
+
+    # NOTE: Load-PmMachines returns its array with "return ,$array"; assign it
+    # directly - wrapping it in @() would nest the whole array as one item.
+    $machines = $null
+    try { $machines = Load-PmMachines } catch { Write-Log "Paper template: PM archive scan failed: $($_.Exception.Message)" }
+    if ($null -eq $machines) { $machines = @() }
+    $machines = @($machines)
+
+
+    $normEq = {
+        param($s)
+        $t = "$s".Trim()
+        $n = 0
+        if ([int]::TryParse($t, [ref]$n)) { return "$n" }
+        return $t.ToUpper()
+    }
+
+    $pmEntries = New-Object System.Collections.ArrayList
+    $seen = @{}
+    $usedMachines = @{}
+
+    $buildPm = {
+        param($Acronym, $Equipment, $Machine, $Row, $WorksheetType)
+        $acr = "$Acronym".Trim().ToUpper()
+        $mno = "$Equipment".Trim()
+        $tasks = @()
+        if ($Machine -and $Machine.Parsed -and $Machine.Parsed.Tasks) { $tasks = @($Machine.Parsed.Tasks) }
+        $defSel = @()
+        if ($tasks.Count -gt 0) { $defSel = Get-PaperTemplateDefaultTaskSelection -Machine $Machine -Tasks $tasks; if ($null -eq $defSel) { $defSel = @() } }
+        $hasStatus = (@($tasks | Where-Object { $_.PSObject.Properties['Status'] -and -not [string]::IsNullOrWhiteSpace("$($_.Status)") }).Count -gt 0)
+        $est = 0.0
+        if ($Machine -and $Machine.EstOpen) { $est = [double]$Machine.EstOpen }
+        elseif ($Row -and $Row.EstimatedHrs) { $est = [double]$Row.EstimatedHrs }
+        return [pscustomobject]@{
+            Key             = "$acr|$(& $normEq $mno)"
+            Acronym         = $acr
+            Equipment       = $mno
+            MachineId       = $(if ($Machine -and "$($Machine.MachineId)".Trim()) { "$($Machine.MachineId)" } else { "$acr $mno".Trim() })
+            ChecklistNo     = $(if ($Machine -and "$($Machine.ChecklistNo)".Trim()) { "$($Machine.ChecklistNo)" } elseif ($Row) { "$($Row.ChecklistNo)" } else { '' })
+            ChecklistDate   = $(if ($Machine) { "$($Machine.ChecklistDate)" } else { '' })
+            RegNo           = $(if ($Row) { "$($Row.WorkOrderNo)" } else { '' })
+            WorksheetType   = "$WorksheetType"
+            Tasks           = $tasks
+            DefaultSelected = @($defSel)
+            HasEmarsResult  = ($tasks.Count -gt 0)
+            HasStatus       = $hasStatus
+            EstHours        = $est
+            Machine         = $Machine
+            Row             = $Row
+        }
+    }
+
+    # 1) Worksheet PM rows first (A/B checklist work orders + PM placeholders).
+    foreach ($row in $rows) {
+        $rt = "$($row.RowType)".Trim().ToUpper()
+        if ($rt -notin @('A', 'B', 'PM')) { continue }
+        $acr = "$($row.Acronym)".Trim().ToUpper()
+        $mno = "$($row.Equipment)".Trim()
+        if (-not $acr -and -not $mno) { continue }
+        $key = "$acr|$(& $normEq $mno)"
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $m = Find-PaperTemplatePmMachine -Machines $machines -Acronym $acr -Equipment $mno -Date $date -WorkOrderNo "$($row.WorkOrderNo)"
+        if ($m) { $usedMachines["$($m.JsonPath)"] = $true }
+        [void]$pmEntries.Add((& $buildPm $acr $mno $m $row $rt))
+    }
+
+    # 2) Archived PM machines for the date that were not on the worksheet.
+    $extra = @($machines | Where-Object {
+        $_ -and "$($_.Acronym)".Trim() -and "$($_.Mno)".Trim() -and $_.SortDate -and ($_.SortDate.Date -eq $date) -and (-not $usedMachines["$($_.JsonPath)"])
+    } | Sort-Object -Property @{ Expression = { "$($_.Acronym)" } }, @{ Expression = { $n = 0; if ([int]::TryParse("$($_.Mno)", [ref]$n)) { $n } else { 0 } } })
+    foreach ($m in $extra) {
+        $acr = "$($m.Acronym)".Trim().ToUpper()
+        $mno = "$($m.Mno)".Trim()
+        $key = "$acr|$(& $normEq $mno)"
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        [void]$pmEntries.Add((& $buildPm $acr $mno $m $null ''))
+    }
+
+    # 3) Worksheet work orders (RowType W).
+    $wos = New-Object System.Collections.ArrayList
+    foreach ($row in $rows) {
+        if ("$($row.RowType)".Trim().ToUpper() -ne 'W') { continue }
+        $est = 0.0
+        if ($row.EstimatedHrs) { try { $est = [double]$row.EstimatedHrs } catch { } }
+        [void]$wos.Add([pscustomobject]@{
+            WorkOrderNo   = "$($row.WorkOrderNo)"
+            Acronym       = "$($row.Acronym)"
+            Equipment     = "$($row.Equipment)"
+            Machine       = "$($row.Acronym) $($row.Equipment)".Trim()
+            WorkCode      = "$($row.WorkCode)"
+            ClassCode     = "$($row.ClassCode)"
+            Description   = "$($row.Description)"
+            PmDescription = "$($row.PmDescription)"
+            EstimatedHrs  = $est
+            DueDate       = "$($row.DueDate)"
+            Priority      = "$($row.Priority)"
+            Route         = "$($row.Route)"
+            Frequency     = "$($row.Frequency)"
+            Row           = $row
+        })
+    }
+
+    # Site / technician for the header (archive Meta.SiteName / config).
+    $siteName = ''
+    foreach ($p in $pmEntries) {
+        if ($p.Machine -and $p.Machine.Parsed -and $p.Machine.Parsed.Meta) {
+            $sn = "$($p.Machine.Parsed.Meta.SiteName)".Trim()
+            if ($sn) { $siteName = $sn; break }
+        }
+    }
+    $cfg = if ($script:config) { $script:config } else { $config }
+    $tech = ''
+    if ($cfg -and $cfg.WorkTracking) { $tech = "$($cfg.WorkTracking.TechnicianName)".Trim() }
+
+    $warnings = @()
+    if ($null -eq $ws) { $warnings += "No worksheet saved for $($date.ToString('yyyy-MM-dd'))." }
+    if ($pmEntries.Count -eq 0) { $warnings += 'No PM checklists for this date.' }
+    if ($wos.Count -eq 0) { $warnings += 'No worksheet work orders for this date.' }
+    $pmNoResult = @($pmEntries | Where-Object { -not $_.HasEmarsResult }).Count
+    if ($pmNoResult -gt 0) { $warnings += "$pmNoResult PM(s) have no eMARS checklist result (listed with blank task rows)." }
+
+    return [pscustomobject]@{
+        Date            = $date
+        DateStamp       = $date.ToString('yyyy-MM-dd')
+        LongDate        = $date.ToString('dddd, MMMM d, yyyy')
+        SiteName        = $siteName
+        Technician      = $tech
+        HasWorksheet    = ($null -ne $ws)
+        WorksheetPath   = $(if ($ws) { Get-WeeklyWorksheetPath -Date $date } else { '' })
+        PMs             = @($pmEntries.ToArray())
+        WorkOrders      = @($wos.ToArray())
+        Warnings        = @($warnings)
+        PmNoResultCount = $pmNoResult
+    }
+}
+
+function New-PaperTemplateHtml {
+    # Builds the printable HTML.  SelectedTasks maps PM.Key -> array of task
+    # ItemNo values to print; a missing key means "leave that PM off" when a
+    # map is supplied (the dialog builds the map from its checkboxes).  With
+    # no map at all every PM is included with its default task selection.
+    param(
+        $Data,
+        [hashtable]$SelectedTasks = $null,
+        [switch]$IncludeSteps,
+        [int]$ReactiveRows = 7,
+        [int]$NewWorkOrderRows = 7,
+        [DateTime]$GeneratedAt = (Get-Date)
+    )
+
+    if ($null -eq $Data) { throw 'New-PaperTemplateHtml: no template data.' }
+    if ($ReactiveRows -lt 0) { $ReactiveRows = 0 }
+    if ($NewWorkOrderRows -lt 0) { $NewWorkOrderRows = 0 }
+    if ($ReactiveRows -gt 20) { $ReactiveRows = 20 }
+    if ($NewWorkOrderRows -gt 20) { $NewWorkOrderRows = 20 }
+
+    $enc = { param($s) [System.Net.WebUtility]::HtmlEncode("$s") }
+    $encLines = {
+        param($s)
+        $t = [System.Net.WebUtility]::HtmlEncode("$s")
+        $t = $t -replace "`r`n", '<br>'
+        $t = $t -replace "`n", '<br>'
+        return $t
+    }
+
+    $css = @'
+* { box-sizing: border-box; }
+html { background: #e9edf1; }
+body { margin: 0; padding: 0; font-family: "Segoe UI", Arial, sans-serif; font-size: 9.5pt; color: #111; }
+.no-print { text-align: center; padding: 10px 8px 4px; }
+.no-print button { font-size: 11pt; padding: 8px 22px; cursor: pointer; background: #2e86c1; color: #ffffff; border: none; border-radius: 3px; font-weight: 600; }
+.no-print span { display: block; margin-top: 5px; color: #4a5568; font-size: 8.5pt; }
+.page { width: 8.5in; min-height: 11in; margin: 10px auto 20px; padding: 0.42in 0.45in; background: #ffffff; box-shadow: 0 4px 18px rgba(0,0,0,0.25); }
+h1 { font-size: 16pt; margin: 0 0 6px; text-align: center; letter-spacing: 0.2px; }
+h2 { font-size: 11pt; margin: 13px 0 5px; padding: 2px 6px; background: #e8eef3; border-left: 4px solid #2e86c1; page-break-after: avoid; }
+h2 .cnt { font-weight: normal; font-size: 8.5pt; color: #555; }
+table { border-collapse: collapse; width: 100%; margin: 3px 0 6px; }
+th, td { border: 1px solid #666; padding: 2.5px 4px; vertical-align: top; font-size: 9pt; }
+th { background: #f0f0f0; font-weight: 600; text-align: left; }
+table.meta { border: none; margin: 0 0 8px; }
+table.meta td { border: none; padding: 1px 5px; font-size: 9.5pt; }
+table.meta td.lbl { font-weight: 600; white-space: nowrap; }
+table.meta td.fill { border-bottom: 1px solid #555; min-width: 1.8in; }
+td.chk, th.chk { text-align: center; width: 0.42in; }
+td.chk { font-size: 12pt; }
+td.num, th.num { text-align: center; white-space: nowrap; }
+.pm { margin: 8px 0 10px; page-break-inside: auto; }
+.pm-head { font-size: 10pt; margin: 0 0 3px; page-break-after: avoid; }
+.pm-head .box { font-size: 12pt; }
+.pm-head .tag { font-size: 7.5pt; padding: 0 4px; border: 1px solid #888; border-radius: 2px; }
+.pm-head .tag.ok { background: #e8f5e9; border-color: #6aa84f; }
+.pm-head .tag.no { background: #fdecea; border-color: #c0392b; }
+.pm-meta { color: #444; font-size: 8.5pt; }
+.pm-note { font-size: 8.5pt; color: #555; margin: 2px 0 3px; font-style: italic; }
+tr.pgroup td { background: #f7f7f7; font-weight: 600; font-size: 8.5pt; }
+tr.steps-row td { border-top: none; padding-top: 0; }
+.steps { font-size: 8.3pt; line-height: 1.25; color: #222; margin: 2px 0 3px 4px; }
+.pm-foot { font-size: 8.5pt; color: #333; margin: 1px 0 2px; }
+.sub { color: #555; font-size: 8pt; margin-top: 1px; }
+table.fill-table td { height: 0.5in; }
+.notes-box { border: 1px solid #666; height: 1.25in; margin: 3px 0 8px; padding: 4px; }
+.rule { border-bottom: 1px solid #ccc; height: 0.28in; }
+.empty { font-size: 9pt; color: #555; font-style: italic; margin: 2px 0 6px; }
+.foot { font-size: 7.5pt; color: #666; margin-top: 8px; border-top: 1px solid #ccc; padding-top: 3px; text-align: center; }
+@media print {
+  @page { size: letter portrait; margin: 0.4in; }
+  html, body { background: #ffffff; }
+  .no-print { display: none !important; }
+  .page { width: auto; min-height: auto; margin: 0; padding: 0; box-shadow: none; }
+  thead { display: table-header-group; }
+  tr, .pm-head { page-break-inside: avoid; }
+  tr.steps-row { page-break-inside: auto; }
+}
+'@
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('<!DOCTYPE html>')
+    [void]$sb.AppendLine('<html lang="en">')
+    [void]$sb.AppendLine('<head>')
+    [void]$sb.AppendLine('<meta charset="utf-8">')
+    [void]$sb.AppendLine("<title>Paper Template - $(& $enc $Data.DateStamp)</title>")
+    [void]$sb.AppendLine('<style>')
+    [void]$sb.AppendLine($css)
+    [void]$sb.AppendLine('</style>')
+    [void]$sb.AppendLine('</head>')
+    [void]$sb.AppendLine('<body>')
+    [void]$sb.AppendLine('<div class="no-print"><button type="button" onclick="window.print()">Print / Save as PDF</button><span>Print this form, fill it in by hand, then enter the items in the app when you are back at your desk.</span></div>')
+    [void]$sb.AppendLine('<div class="page">')
+    [void]$sb.AppendLine('<h1>Daily Maintenance Paper Template</h1>')
+
+    # ---- header -----------------------------------------------------------------
+    $genText = $GeneratedAt.ToString('M/d/yyyy h:mm tt')
+    $siteCell = if ("$($Data.SiteName)".Trim()) { "&nbsp;" + (& $enc $Data.SiteName) } else { '&nbsp;' }
+    $techCell = if ("$($Data.Technician)".Trim()) { "&nbsp;" + (& $enc $Data.Technician) } else { '&nbsp;' }
+    [void]$sb.AppendLine('<table class="meta">')
+    [void]$sb.AppendLine("<tr><td class=""lbl"">Date:</td><td class=""val""><b>$(& $enc $Data.LongDate)</b></td><td class=""lbl"">Site:</td><td class=""val fill"">$siteCell</td></tr>")
+    [void]$sb.AppendLine("<tr><td class=""lbl"">Technician:</td><td class=""val fill"">$techCell</td><td class=""lbl"">Printed:</td><td class=""val"">$(& $enc $genText)</td></tr>")
+    [void]$sb.AppendLine('</table>')
+    [void]$sb.AppendLine('<div class="pm-note">Check tasks off as you complete them; record actual time and notes. Blank rows below are for items that are not on the worksheet.</div>')
+
+    # ---- PM checklists ----------------------------------------------------------
+    $pmTotal = @($Data.PMs).Count
+    [void]$sb.AppendLine("<h2>PM Checklists <span class=""cnt"">($pmTotal)</span></h2>")
+    $includedPm = 0
+    $selectedTaskCount = 0
+    foreach ($pm in @($Data.PMs)) {
+        if ($null -ne $SelectedTasks) {
+            if (-not $SelectedTasks.ContainsKey($pm.Key)) { continue }
+        }
+        $includedPm++
+        $selSetSrc = if ($null -ne $SelectedTasks) { @($SelectedTasks[$pm.Key]) } else { @($pm.DefaultSelected) }
+        $selSet = @{}
+        foreach ($s in @($selSetSrc)) { $selSet["$s"] = $true }
+        $tasks = @($pm.Tasks)
+        $selected = @()
+        foreach ($t in $tasks) { if ($selSet.ContainsKey("$($t.ItemNo)")) { $selected += $t } }
+        $selectedTaskCount += $selected.Count
+
+        $estSelMin = 0
+        foreach ($t in $selected) { $estSelMin += [int]$t.EstTimeMin }
+
+        $taskCount = $tasks.Count
+        $pendingN = 0; $doneN = 0
+        foreach ($t in $tasks) {
+            if ($t.PSObject.Properties['Status']) {
+                $st = "$($t.Status)".Trim().ToLower()
+                if ($st -eq 'pending') { $pendingN++ }
+                elseif ($st) { $doneN++ }
+            }
+        }
+        $metaParts = @()
+        if ("$($pm.ChecklistNo)".Trim() -and "$($pm.ChecklistNo)".Trim() -ne '0') { $metaParts += "Checklist No. $($pm.ChecklistNo)" }
+        if ("$($pm.RegNo)".Trim()) { $metaParts += "Reg-WO $($pm.RegNo)" }
+        if ("$($pm.ChecklistDate)".Trim()) { $metaParts += "eMARS $($pm.ChecklistDate)" }
+        if ($pm.EstHours -and [double]$pm.EstHours -gt 0) { $metaParts += ("Est {0} h" -f [double]$pm.EstHours) }
+        if ($taskCount -gt 0) {
+            if ($pm.HasStatus) { $metaParts += "$taskCount task(s): $pendingN pending, $doneN done" }
+            else { $metaParts += "$taskCount task(s)" }
+            $metaParts += ("$($selected.Count) selected" + $(if ($selected.Count -gt 0) { " (" + $estSelMin + " min)" } else { '' }))
+        }
+        $tagHtml = if ($taskCount -gt 0) { '<span class="tag ok">eMARS result</span>' } else { '<span class="tag no">no eMARS result</span>' }
+
+        [void]$sb.AppendLine('<div class="pm">')
+        [void]$sb.AppendLine("<div class=""pm-head""><span class=""box"">&#9744;</span> <b>$(& $enc $pm.MachineId)</b> &nbsp;$tagHtml &nbsp;<span class=""pm-meta"">$(& $enc ($metaParts -join ' | '))</span></div>")
+
+        if ($selected.Count -gt 0) {
+            [void]$sb.AppendLine('<table class="tasks">')
+            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est min</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
+            [void]$sb.AppendLine('<tbody>')
+            $lastGroup = $null
+            foreach ($t in $selected) {
+                $grp = "$($t.PowerState)".Trim()
+                if (-not $grp) { $grp = 'Tasks' }
+                if ($grp -ne $lastGroup) {
+                    [void]$sb.AppendLine("<tr class=""pgroup""><td colspan=""6"">$(& $enc $grp)</td></tr>")
+                    $lastGroup = $grp
+                }
+                $estMin = [int]$t.EstTimeMin
+                [void]$sb.AppendLine("<tr class=""task""><td class=""chk"">&#9744;</td><td>$(& $enc $t.ItemNo)</td><td>$(& $enc $t.Component)</td><td class=""num"">$estMin</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
+                if ($IncludeSteps) {
+                    $stepText = "$($t.InstructionText)"
+                    if ([string]::IsNullOrWhiteSpace($stepText) -and $t.PSObject.Properties['InstructionHtml'] -and "$($t.InstructionHtml)".Trim()) {
+                        $tmp = "$($t.InstructionHtml)" -replace '(?i)<br\s*/?>', "`n"
+                        $tmp = $tmp -replace '(?i)</(p|li|ol|ul|div|h\d)>', "`n"
+                        $tmp = $tmp -replace '(?s)<[^>]+>', ''
+                        $stepText = [System.Net.WebUtility]::HtmlDecode($tmp)
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($stepText)) {
+                        [void]$sb.AppendLine("<tr class=""steps-row""><td></td><td></td><td colspan=""4""><div class=""steps"">$(& $encLines $stepText)</div></td></tr>")
+                    }
+                }
+            }
+            [void]$sb.AppendLine('</tbody></table>')
+        } else {
+            if ($taskCount -gt 0) {
+                [void]$sb.AppendLine('<div class="pm-note">No tasks selected for today - use the blank rows below if you want to add any.</div>')
+            } else {
+                [void]$sb.AppendLine('<div class="pm-note">No eMARS checklist result for this PM - write the tasks you complete below.</div>')
+            }
+            [void]$sb.AppendLine('<table class="tasks">')
+            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est min</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
+            [void]$sb.AppendLine('<tbody>')
+            $blankRows = if ($taskCount -gt 0) { 2 } else { 3 }
+            for ($b = 0; $b -lt $blankRows; $b++) {
+                [void]$sb.AppendLine('<tr class="task"><td class="chk">&#9744;</td><td>&nbsp;</td><td>&nbsp;</td><td class="num">&nbsp;</td><td class="num">&nbsp;</td><td>&nbsp;</td></tr>')
+            }
+            [void]$sb.AppendLine('</tbody></table>')
+        }
+        [void]$sb.AppendLine('<div class="pm-foot">PM actual time: ______ h &nbsp;&nbsp; Completed by: ____________________ &nbsp;&nbsp; Notes: ________________________________________________</div>')
+        [void]$sb.AppendLine('</div>')
+    }
+    if ($includedPm -eq 0) {
+        [void]$sb.AppendLine('<p class="empty">No PM checklists included for this date.</p>')
+    }
+
+    # ---- work orders from the worksheet -----------------------------------------
+    $wos = @($Data.WorkOrders)
+    [void]$sb.AppendLine("<h2>Work Orders - from Worksheet <span class=""cnt"">($($wos.Count))</span></h2>")
+    [void]$sb.AppendLine('<table class="grid">')
+    [void]$sb.AppendLine('<thead><tr><th style="width:0.9in">WO #</th><th style="width:1.15in">Equipment</th><th>Description</th><th class="num" style="width:0.5in">Est h</th><th class="num" style="width:0.6in">Actual h</th><th style="width:1.5in">Notes / parts</th></tr></thead>')
+    [void]$sb.AppendLine('<tbody>')
+    if ($wos.Count -eq 0) {
+        [void]$sb.AppendLine('<tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td class="num">&nbsp;</td><td class="num">&nbsp;</td><td>&nbsp;</td></tr>')
+    } else {
+        foreach ($wo in $wos) {
+            $woDesc = (& $enc $wo.Description)
+            if ("$($wo.PmDescription)".Trim() -and "$($wo.PmDescription)" -ne "$($wo.Description)") { $woDesc += '<div class="sub">' + (& $enc $wo.PmDescription) + '</div>' }
+            $woMeta = @()
+            if ("$($wo.DueDate)".Trim()) { $woMeta += "Due $($wo.DueDate)" }
+            if ("$($wo.Priority)".Trim()) { $woMeta += "Prio $($wo.Priority)" }
+            if ("$($wo.Route)".Trim()) { $woMeta += "Route $($wo.Route)" }
+            if ($woMeta.Count -gt 0) { $woDesc += '<div class="sub">' + (& $enc ($woMeta -join ' | ')) + '</div>' }
+            $woEst = if ([double]$wo.EstimatedHrs -gt 0) { "$($wo.EstimatedHrs)" } else { '&nbsp;' }
+            [void]$sb.AppendLine("<tr><td>$(& $enc $wo.WorkOrderNo)</td><td>$(& $enc $wo.Machine)</td><td>$woDesc</td><td class=""num"">$woEst</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
+        }
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    # ---- reactive calls (blank) --------------------------------------------------
+    [void]$sb.AppendLine("<h2>Reactive Calls <span class=""cnt"">(not on the worksheet)</span></h2>")
+    [void]$sb.AppendLine('<table class="grid fill-table">')
+    [void]$sb.AppendLine('<thead><tr><th class="num" style="width:0.25in">#</th><th style="width:0.55in">Time</th><th style="width:1.2in">Equipment (Acronym / No.)</th><th>Problem / work performed</th><th style="width:0.8in">WO #</th><th class="num" style="width:0.45in">Hrs</th><th style="width:1.3in">Notes / parts</th></tr></thead>')
+    [void]$sb.AppendLine('<tbody>')
+    for ($r = 1; $r -le $ReactiveRows; $r++) {
+        [void]$sb.AppendLine("<tr class=""blank-row""><td class=""num"">$r</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>")
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    # ---- new work orders to be created (blank) ----------------------------------
+    [void]$sb.AppendLine("<h2>New Work Orders to be Created <span class=""cnt"">(write up in eMARS later)</span></h2>")
+    [void]$sb.AppendLine('<table class="grid fill-table">')
+    [void]$sb.AppendLine('<thead><tr><th class="num" style="width:0.25in">#</th><th style="width:1.2in">Equipment (Acronym / No.)</th><th>Description / problem found</th><th style="width:0.7in">Priority</th><th class="num" style="width:0.5in">Est h</th><th style="width:1.5in">Notes / parts</th></tr></thead>')
+    [void]$sb.AppendLine('<tbody>')
+    for ($r = 1; $r -le $NewWorkOrderRows; $r++) {
+        [void]$sb.AppendLine("<tr class=""blank-row""><td class=""num"">$r</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>")
+    }
+    [void]$sb.AppendLine('</tbody></table>')
+
+    # ---- notes -------------------------------------------------------------------
+    [void]$sb.AppendLine('<h2>Notes</h2>')
+    [void]$sb.AppendLine('<div class="notes-box"><div class="rule"></div><div class="rule"></div><div class="rule"></div><div class="rule"></div></div>')
+
+    [void]$sb.AppendLine("<div class=""foot"">Paper template generated $(& $enc $genText) by Parts Management System &nbsp;|&nbsp; PMs: $includedPm of $pmTotal &nbsp;|&nbsp; tasks selected: $selectedTaskCount &nbsp;|&nbsp; worksheet work orders: $($wos.Count) &nbsp;|&nbsp; reactive rows: $ReactiveRows &nbsp;|&nbsp; new work-order rows: $NewWorkOrderRows</div>")
+    [void]$sb.AppendLine('</div>')
+    [void]$sb.AppendLine('</body>')
+    [void]$sb.AppendLine('</html>')
+    return $sb.ToString()
+}
+
+function New-PaperTemplateFile {
+    # Writes the printable HTML under Work Tracking\Paper Templates and opens it
+    # in the default browser (unless -NoOpen / headless).  Returns the path.
+    param(
+        [DateTime]$Date = (Get-Date),
+        [hashtable]$SelectedTasks = $null,
+        [switch]$IncludeSteps,
+        [int]$ReactiveRows = 7,
+        [int]$NewWorkOrderRows = 7,
+        [string]$OutputDirectory = '',
+        [switch]$NoOpen
+    )
+
+    $data = Get-PaperTemplateData -Date $Date
+    $html = New-PaperTemplateHtml -Data $data -SelectedTasks $SelectedTasks -IncludeSteps:$IncludeSteps -ReactiveRows $ReactiveRows -NewWorkOrderRows $NewWorkOrderRows
+
+    $dir = if ($OutputDirectory) { $OutputDirectory } else { Get-PaperTemplateDirectory }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+    $path = Join-Path $dir ("Paper-Template-$($data.DateStamp)-$stamp.html")
+    [System.IO.File]::WriteAllText($path, $html, (New-Object System.Text.UTF8Encoding($true)))
+    Write-Log "Paper template saved: $path ($([Math]::Round($html.Length/1KB,1)) KB)"
+
+    if (-not $NoOpen -and -not $global:PM_HEADLESS) {
+        try { Start-Process $path } catch { Write-Log "Paper template: could not open '$path' - $($_.Exception.Message)" }
+    }
+    return $path
+}
+
+function Show-PaperTemplateDialog {
+    # Actions-tab entry point.  Lets the user pick the day, choose which PM
+    # tasks they intend to complete today, toggle printing task steps, and set
+    # the number of blank reactive-call / new-work-order rows.  Returns the
+    # generated HTML path, or $null on cancel.  (Headless: returns the form.)
+    param([DateTime]$Date = [DateTime]::MinValue)
+
+    $suggested = (Get-Date).Date
+    if ($Date -ne [DateTime]::MinValue) { $suggested = $Date.Date }
+    elseif ($script:pmDatePicker) { $suggested = $script:pmDatePicker.Value.Date }
+    elseif ($script:wsDatePicker) { $suggested = $script:wsDatePicker.Value.Date }
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Create Paper Template'
+    $form.Size = New-Object System.Drawing.Size(1040, 740)
+    $form.MinimumSize = New-Object System.Drawing.Size(840, 580)
+    $form.StartPosition = 'CenterParent'
+    $form.FormBorderStyle = 'Sizable'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $form.Tag = $null
+
+    # ---- result list (Fill) ------------------------------------------------------
+    $lvTasks = New-Object System.Windows.Forms.ListView
+    $lvTasks.Dock = 'Fill'
+    $lvTasks.CheckBoxes = $true
+    $lvTasks.FullRowSelect = $true
+    $lvTasks.HideSelection = $false
+    $lvTasks.Columns.Add("PM / Task", 280)       | Out-Null
+    $lvTasks.Columns.Add("Details", 520)         | Out-Null
+    $lvTasks.Columns.Add("Est", 55)              | Out-Null
+    $lvTasks.Columns.Add("eMARS Status", 95)     | Out-Null
+    Set-ListViewStyle -ListView $lvTasks
+    $form.Controls.Add($lvTasks)
+
+    # ---- bottom bar --------------------------------------------------------------
+    $btnBar = New-Object System.Windows.Forms.Panel
+    $btnBar.Dock = 'Bottom'
+    $btnBar.Height = 104
+    $form.Controls.Add($btnBar)
+
+    $chkSteps = New-Object System.Windows.Forms.CheckBox
+    $chkSteps.Text = "Include PM task steps (instructions)"
+    $chkSteps.Checked = $true
+    $chkSteps.AutoSize = $true
+    $chkSteps.Location = New-Object System.Drawing.Point(12, 10)
+    $btnBar.Controls.Add($chkSteps)
+
+    $lblReactive = New-Object System.Windows.Forms.Label
+    $lblReactive.Text = "Reactive call rows:"
+    $lblReactive.AutoSize = $true
+    $lblReactive.Location = New-Object System.Drawing.Point(340, 12)
+    $btnBar.Controls.Add($lblReactive)
+
+    $numReactive = New-Object System.Windows.Forms.NumericUpDown
+    $numReactive.Minimum = 0
+    $numReactive.Maximum = 20
+    $numReactive.Value = 7
+    $numReactive.Location = New-Object System.Drawing.Point(460, 8)
+    $numReactive.Size = New-Object System.Drawing.Size(52, 24)
+    $btnBar.Controls.Add($numReactive)
+
+    $lblNewWo = New-Object System.Windows.Forms.Label
+    $lblNewWo.Text = "New work-order rows:"
+    $lblNewWo.AutoSize = $true
+    $lblNewWo.Location = New-Object System.Drawing.Point(532, 12)
+    $btnBar.Controls.Add($lblNewWo)
+
+    $numNewWo = New-Object System.Windows.Forms.NumericUpDown
+    $numNewWo.Minimum = 0
+    $numNewWo.Maximum = 20
+    $numNewWo.Value = 7
+    $numNewWo.Location = New-Object System.Drawing.Point(665, 8)
+    $numNewWo.Size = New-Object System.Drawing.Size(52, 24)
+    $btnBar.Controls.Add($numNewWo)
+
+    $btnAllTasks = New-Object System.Windows.Forms.Button
+    $btnAllTasks.Text = "Check All Tasks"
+    $btnAllTasks.Size = New-Object System.Drawing.Size(130, 28)
+    $btnAllTasks.Location = New-Object System.Drawing.Point(742, 6)
+    $btnAllTasks.Anchor = 'Top,Right'
+    $btnAllTasks.FlatStyle = 'Flat'
+    $btnAllTasks.FlatAppearance.BorderSize = 0
+    $btnAllTasks.BackColor = [System.Drawing.Color]::FromArgb(52,152,219)
+    $btnAllTasks.ForeColor = [System.Drawing.Color]::White
+    $btnAllTasks.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $btnAllTasks.Cursor = 'Hand'
+    $btnBar.Controls.Add($btnAllTasks)
+
+    $btnNoTasks = New-Object System.Windows.Forms.Button
+    $btnNoTasks.Text = "Clear All Tasks"
+    $btnNoTasks.Size = New-Object System.Drawing.Size(130, 28)
+    $btnNoTasks.Location = New-Object System.Drawing.Point(880, 6)
+    $btnNoTasks.Anchor = 'Top,Right'
+    $btnNoTasks.FlatStyle = 'Flat'
+    $btnNoTasks.FlatAppearance.BorderSize = 0
+    $btnNoTasks.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $btnNoTasks.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $btnNoTasks.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $btnNoTasks.Cursor = 'Hand'
+    $btnBar.Controls.Add($btnNoTasks)
+
+    $lblPick = New-Object System.Windows.Forms.Label
+    $lblPick.Text = ""
+    $lblPick.AutoSize = $true
+    $lblPick.Location = New-Object System.Drawing.Point(12, 58)
+    $lblPick.ForeColor = [System.Drawing.Color]::FromArgb(90,100,115)
+    $btnBar.Controls.Add($lblPick)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = "Cancel"
+    $btnCancel.Size = New-Object System.Drawing.Size(90, 32)
+    $btnCancel.Location = New-Object System.Drawing.Point(930, 50)
+    $btnCancel.Anchor = 'Top,Right'
+    $btnCancel.FlatStyle = 'Flat'
+    $btnCancel.FlatAppearance.BorderSize = 0
+    $btnCancel.BackColor = [System.Drawing.Color]::FromArgb(189,195,199)
+    $btnCancel.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $btnCancel.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $btnCancel.Cursor = 'Hand'
+    $btnBar.Controls.Add($btnCancel)
+
+    $btnCreate = New-Object System.Windows.Forms.Button
+    $btnCreate.Text = "Create && Open Template"
+    $btnCreate.Size = New-Object System.Drawing.Size(190, 32)
+    $btnCreate.Location = New-Object System.Drawing.Point(730, 50)
+    $btnCreate.Anchor = 'Top,Right'
+    $btnCreate.FlatStyle = 'Flat'
+    $btnCreate.FlatAppearance.BorderSize = 0
+    $btnCreate.BackColor = [System.Drawing.Color]::FromArgb(39,174,96)
+    $btnCreate.ForeColor = [System.Drawing.Color]::White
+    $btnCreate.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $btnCreate.Cursor = 'Hand'
+    $btnBar.Controls.Add($btnCreate)
+
+    # ---- top bar -----------------------------------------------------------------
+    $topBar = New-Object System.Windows.Forms.Panel
+    $topBar.Dock = 'Top'
+    $topBar.Height = 106
+    $topBar.BackColor = [System.Drawing.Color]::White
+    $topBar.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 0)
+
+    $lblTitle = New-Object System.Windows.Forms.Label
+    $lblTitle.Text = "Create Paper Template"
+    $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $lblTitle.AutoSize = $true
+    $lblTitle.Location = New-Object System.Drawing.Point(12, 8)
+    $topBar.Controls.Add($lblTitle)
+
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = "Uses the worksheet work orders and PM checklists for the day. Uncheck PMs/tasks you are not doing today; eMARS pending tasks start checked."
+    $lblHint.Location = New-Object System.Drawing.Point(12, 32)
+    $lblHint.Size = New-Object System.Drawing.Size(1000, 20)
+    $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(110,120,135)
+    $topBar.Controls.Add($lblHint)
+
+    $lblDate = New-Object System.Windows.Forms.Label
+    $lblDate.Text = "Date:"
+    $lblDate.AutoSize = $true
+    $lblDate.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $lblDate.Location = New-Object System.Drawing.Point(12, 62)
+    $topBar.Controls.Add($lblDate)
+
+    $dtpDate = New-Object System.Windows.Forms.DateTimePicker
+    $dtpDate.Format = [System.Windows.Forms.DateTimePickerFormat]::Custom
+    $dtpDate.CustomFormat = 'yyyy-MM-dd'
+    $dtpDate.Value = $suggested
+    $dtpDate.Location = New-Object System.Drawing.Point(58, 58)
+    $dtpDate.Size = New-Object System.Drawing.Size(120, 24)
+    $topBar.Controls.Add($dtpDate)
+
+    $lblStatus = New-Object System.Windows.Forms.Label
+    $lblStatus.Text = ""
+    $lblStatus.Location = New-Object System.Drawing.Point(196, 62)
+    $lblStatus.Size = New-Object System.Drawing.Size(830, 20)
+    $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
+    $lblStatus.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $topBar.Controls.Add($lblStatus)
+
+    $lblFootNote = New-Object System.Windows.Forms.Label
+    $lblFootNote.Text = "Blank rows for reactive calls and new work orders are added automatically; worksheet work orders are always included."
+    $lblFootNote.Location = New-Object System.Drawing.Point(12, 82)
+    $lblFootNote.Size = New-Object System.Drawing.Size(1000, 18)
+    $lblFootNote.ForeColor = [System.Drawing.Color]::FromArgb(120,130,145)
+    $topBar.Controls.Add($lblFootNote)
+
+    $form.Controls.Add($topBar)   # Top added LAST (see dock-order note in Show-PmFetchEmarsDialog)
+
+    # ---- state + behaviour -------------------------------------------------------
+    $state = @{
+        Suppress  = $false
+        Data      = $null
+        PMItems   = @{}
+        TaskItems = New-Object System.Collections.ArrayList
+    }
+
+    $updateSummary = {
+        $pmN = 0; $taskN = 0; $mins = 0
+        foreach ($key in @($state.PMItems.Keys)) { if ($state.PMItems[$key].Checked) { $pmN++ } }
+        foreach ($ti in $state.TaskItems) {
+            if ($ti.Item.Checked) {
+                $taskN++
+                try { $mins += [int]$ti.Task.EstTimeMin } catch { }
+            }
+        }
+        $lblPick.Text = "Selected: $pmN PM(s), $taskN task(s), est. $mins min  -  unchecked PMs are left off the template."
+    }.GetNewClosure()
+
+    $refreshList = {
+        $state.Suppress = $true
+        try {
+            $lvTasks.BeginUpdate()
+            try {
+                $lvTasks.Items.Clear()
+                $state.PMItems = @{}
+                $state.TaskItems = New-Object System.Collections.ArrayList
+                $date = $dtpDate.Value.Date
+                $data = Get-PaperTemplateData -Date $date
+                $state.Data = $data
+                foreach ($pm in @($data.PMs)) {
+                    $pi = New-Object System.Windows.Forms.ListViewItem("$($pm.MachineId)")
+                    $detParts = @()
+                    if ("$($pm.ChecklistNo)".Trim() -and "$($pm.ChecklistNo)".Trim() -ne '0') { $detParts += "Checklist No. $($pm.ChecklistNo)" }
+                    if ("$($pm.RegNo)".Trim()) { $detParts += "Reg-WO $($pm.RegNo)" }
+                    if ("$($pm.ChecklistDate)".Trim()) { $detParts += "eMARS $($pm.ChecklistDate)" }
+                    if ($pm.Tasks.Count -gt 0) {
+                        $pend = @($pm.Tasks | Where-Object { $_.PSObject.Properties['Status'] -and "$($_.Status)".Trim().ToLower() -eq 'pending' }).Count
+                        if ($pm.HasStatus) { $detParts += "$($pm.Tasks.Count) task(s) ($pend pending)" } else { $detParts += "$($pm.Tasks.Count) task(s)" }
+                    } else {
+                        $detParts += "no eMARS checklist result"
+                    }
+                    $pi.SubItems.Add(($detParts -join '  |  ')) | Out-Null
+                    $pi.SubItems.Add($(if ([double]$pm.EstHours -gt 0) { "$($pm.EstHours) h" } else { '' })) | Out-Null
+                    $pi.SubItems.Add($(if ($pm.HasEmarsResult) { 'eMARS result' } else { 'no result' })) | Out-Null
+                    $pi.Tag = @{ Kind = 'PM'; Key = $pm.Key; PM = $pm }
+                    $pi.Checked = $true
+                    $pi.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+                    $pi.BackColor = [System.Drawing.Color]::FromArgb(240,244,248)
+                    [void]$lvTasks.Items.Add($pi)
+                    $state.PMItems[$pm.Key] = $pi
+
+                    foreach ($t in @($pm.Tasks)) {
+                        $ti = New-Object System.Windows.Forms.ListViewItem("        $($t.ItemNo)")
+                        $det = "$($t.Component)"
+                        if ("$($t.PowerState)".Trim()) { $det += "  [$($t.PowerState)]" }
+                        $ti.SubItems.Add($det) | Out-Null
+                        $ti.SubItems.Add("$([int]$t.EstTimeMin)") | Out-Null
+                        $stTxt = ''
+                        if ($t.PSObject.Properties['Status']) { $stTxt = "$($t.Status)".Trim() }
+                        $ti.SubItems.Add($stTxt) | Out-Null
+                        $ti.Tag = @{ Kind = 'Task'; Key = $pm.Key; ItemNo = "$($t.ItemNo)"; Task = $t }
+                        $ti.Checked = (@($pm.DefaultSelected) -contains "$($t.ItemNo)")
+                        [void]$lvTasks.Items.Add($ti)
+                        [void]$state.TaskItems.Add([pscustomobject]@{ Key = $pm.Key; Item = $ti; Task = $t })
+                    }
+                }
+            } finally { $lvTasks.EndUpdate() }
+
+            $pmWith = @($data.PMs | Where-Object { $_.HasEmarsResult }).Count
+            $pmNo   = @($data.PMs | Where-Object { -not $_.HasEmarsResult }).Count
+            $warn = ''
+            if (@($data.Warnings).Count -gt 0) { $warn = '  ' + (@($data.Warnings) -join ' ') }
+            $lblStatus.Text = ("{0}: {1} PM(s) ({2} with eMARS result, {3} without), {4} worksheet work order(s).{5}" -f $date.ToString('yyyy-MM-dd'), @($data.PMs).Count, $pmWith, $pmNo, @($data.WorkOrders).Count, $warn)
+        } catch {
+            Write-Log "Paper template dialog: refresh failed - $($_.Exception.Message)"
+            $lblStatus.Text = "Could not read the day's worksheet / PM archive: $($_.Exception.Message)"
+        } finally {
+            $state.Suppress = $false
+        }
+        & $updateSummary
+    }.GetNewClosure()
+
+    $lvTasks.Add_ItemChecked({
+        param($s, $e)
+        if ($state.Suppress) { return }
+        $item = $e.Item
+        if ($null -eq $item) { return }
+        $tag = $item.Tag
+        if ($null -eq $tag) { return }
+        if ($tag.Kind -eq 'PM') {
+            $state.Suppress = $true
+            try {
+                foreach ($ti in $state.TaskItems) {
+                    if ($ti.Key -eq $tag.Key) { $ti.Item.Checked = [bool]$item.Checked }
+                }
+            } finally { $state.Suppress = $false }
+        } elseif ($tag.Kind -eq 'Task' -and $item.Checked) {
+            $parent = $state.PMItems[$tag.Key]
+            if ($parent -and -not $parent.Checked) {
+                $state.Suppress = $true
+                try { $parent.Checked = $true } finally { $state.Suppress = $false }
+            }
+        }
+        & $updateSummary
+    }.GetNewClosure())
+
+    $btnAllTasks.Add_Click({
+        $state.Suppress = $true
+        try {
+            foreach ($key in @($state.PMItems.Keys)) { $state.PMItems[$key].Checked = $true }
+            foreach ($ti in $state.TaskItems) { $ti.Item.Checked = $true }
+        } finally { $state.Suppress = $false }
+        & $updateSummary
+    }.GetNewClosure())
+
+    $btnNoTasks.Add_Click({
+        $state.Suppress = $true
+        try {
+            foreach ($ti in $state.TaskItems) { $ti.Item.Checked = $false }
+        } finally { $state.Suppress = $false }
+        & $updateSummary
+    }.GetNewClosure())
+
+    $dtpDate.Add_ValueChanged({ & $refreshList }.GetNewClosure())
+
+    $btnCancel.Add_Click({ $form.Tag = $null; $form.Close() }.GetNewClosure())
+
+    $btnCreate.Add_Click({
+        $date = $dtpDate.Value.Date
+        $data = $state.Data
+        if ($null -eq $data -or "$($data.DateStamp)" -ne $date.ToString('yyyy-MM-dd')) {
+            $data = Get-PaperTemplateData -Date $date
+            $state.Data = $data
+        }
+        if (@($data.PMs).Count -eq 0 -and @($data.WorkOrders).Count -eq 0) {
+            if (-not $global:PM_HEADLESS) {
+                $ans = [System.Windows.Forms.MessageBox]::Show(
+                    "No worksheet entries or PM checklists were found for $($date.ToString('yyyy-MM-dd')).`r`n`r`nCreate a blank template anyway?",
+                    "Create Paper Template",
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                    [System.Windows.Forms.MessageBoxIcon]::Question)
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            }
+        }
+        $selMap = @{}
+        foreach ($pm in @($data.PMs)) {
+            $parent = $state.PMItems[$pm.Key]
+            if ($null -eq $parent -or -not $parent.Checked) { continue }
+            $items = @()
+            foreach ($ti in $state.TaskItems) {
+                if ($ti.Key -eq $pm.Key -and $ti.Item.Checked) { $items += "$($ti.Task.ItemNo)" }
+            }
+            $selMap[$pm.Key] = $items
+        }
+        try {
+            $path = New-PaperTemplateFile -Date $date -SelectedTasks $selMap -IncludeSteps:$chkSteps.Checked -ReactiveRows ([int]$numReactive.Value) -NewWorkOrderRows ([int]$numNewWo.Value)
+            $form.Tag = $path
+            Write-Log "Paper template created: $path (PMs included: $($selMap.Count), reactive rows: $([int]$numReactive.Value), new work-order rows: $([int]$numNewWo.Value), steps=$($chkSteps.Checked))"
+            if (-not $global:PM_HEADLESS) {
+                [System.Windows.Forms.MessageBox]::Show(
+                    "Paper template created:`r`n$path`r`n`r`nIt has been opened in your default browser - use Print (or Ctrl+P) to print it, then fill it in by hand and enter the items in the app later.",
+                    "Paper Template", "OK", "Information") | Out-Null
+            }
+            $form.Close()
+        } catch {
+            Write-Log "Paper template creation failed: $($_.Exception.Message)"
+            if (-not $global:PM_HEADLESS) {
+                [System.Windows.Forms.MessageBox]::Show("Could not create the paper template:`r`n$($_.Exception.Message)", "Paper Template", "OK", "Error") | Out-Null
+            }
+        }
+    }.GetNewClosure())
+
+    & $refreshList
+    if ($global:PM_HEADLESS) { return $form }
+    [void]$form.ShowDialog()
+    return $form.Tag
+}
+
+
 function Show-MainForm {
     if (-not (Test-Path $script:configPath)) {
         $suggested = Join-Path $PSScriptRoot 'PartsMgmt'
@@ -23349,6 +24250,7 @@ function Show-MainForm {
         @{Text="Update Parts Books";             Action={ Update-PartsBooks };                                    Style='Primary' }
         @{Text="Update Parts Room";              Action={ Update-PartsRoom };                                     Style='Primary' }
         @{Text="Look Up Work Orders";            Action={ Show-WorkOrderLookupDialog };                           Style='Primary' }
+        @{Text="Create Paper Template";         Action={ Show-PaperTemplateDialog };                             Style='Success' }
         @{Text="Search for a Part";              Action={ $tabControl.SelectedTab = $searchTab };                 Style='Primary' }
         @{Text="Make an MTSC Ticket";            Action={ Make-MTSCTicket };                                      Style='Secondary' }
         @{Text="Search Knowledge Base";          Action={ Search-KnowledgeBase };                                 Style='Secondary' }

@@ -8,7 +8,7 @@ This maintenance software is a PowerShell-based GUI application (built on Window
 - **Parts Books** — searchable cross-reference across MS handbook volumes
 - **Work Tracking** — reactive calls, work orders, PM checklists, weekly eDAC worksheets, and an append-only event log ("Historian")
 - **Search** — NSN, OEM/Part Number, and description search across all sources
-- **Reporting** — on-demand work-tracking reports exportable as text
+- **Reporting** — on-demand work-tracking reports exportable as text, plus a printable daily paper template
 
 The application is driven by a single script, `UI-Script.ps1`, plus a small on-disk data tree (config + CSVs + JSON). An installation wizard is built into the UI and can be re-run from the **Settings** tab at any time.
 
@@ -53,6 +53,8 @@ Five changes, all behind the same single-script UI:
    (`PmStockroom`, `PmHttp`, `PmFigureHtml`, `PmAtomic`); every data file is written to
    a temp file in the same folder and swapped in, so no reader ever sees a half-written
    Config, CSV, index or figure page.
+
+**Also added on this branch:** **Actions → Create Paper Template** builds a printable daily field form from the worksheet work orders and PM checklists (with eMARS task selection and optional task steps, plus blank reactive-call and new-work-order rows). See *Paper Template* under the Actions Tab below.
 
 ### Pipeline on this branch
 
@@ -409,6 +411,8 @@ If no `Config.json` exists yet, the **Installation Setup** wizard opens automati
 │   │   └── YYYY-MM-DD.json
 │   ├── PM Checklists/
 │   │   └── <ACRONYM>_<MNO>_<CHECKNO>_<YYYY-MM-DD>.{html,json}
+│   ├── Paper Templates/
+│   │   └── Paper-Template-<YYYY-MM-DD>-<HHMMSS>.html
 │   └── Reports/
 └── Debug Dumps/          (created on demand for failed automatic fetches)
 ```
@@ -519,6 +523,8 @@ Each machine is a tab. The task grid supports:
 
 Selections persist in a per-checklist `.session.json` sidecar.
 
+Tasks fetched from eMARS also record their eMARS status (`Status`: `pending` / `done`) in the archive JSON. **Create Paper Template** (Actions tab) uses it to preselect the pending tasks for the day's printed form.
+
 ### Weekly Worksheet
 
 Works with the eDAC **Weekly Assignment Worksheet**.
@@ -582,6 +588,7 @@ Reports can be copied to the clipboard or saved under `Work Tracking/Reports/`.
 | **Request a Work Order** | *(not yet implemented)* |
 | **Make an MTSC Ticket** | Opens the MTSC ticket login page. |
 | **Search Knowledge Base** | Opens a small dialog; submits the query to ServiceNow KB search. |
+| **Create Paper Template** | Builds a printable daily field form from the worksheet work orders + PM checklists (see *Paper Template* below). |
 
 ### Parts Book / Parts Room Registry
 | Action | Behavior |
@@ -593,6 +600,28 @@ Reports can be copied to the clipboard or saved under `Work Tracking/Reports/`.
 | **Add 1-Day / 2-Day Parts Room** | *(future)* |
 
 > The **Actions** tab is a UI feature. It is unrelated to the legacy `Actions.csv` file, which is no longer used.
+
+### Paper Template
+
+**Create Paper Template** builds a printable HTML form for a day and opens it in your default browser — use **Print / Save as PDF** (or Ctrl+P), fill it in by hand, then enter the items in the app when you are back at your desk. It is meant for days when there is no time to track every little thing in the app.
+
+The dialog:
+- **Date** — defaults to the PM Checklist sub-tab's date (then the worksheet date, then today). Changing it reloads the PMs and work orders for that day.
+- **PM / task list** — one checked row per PM, with its eMARS checklist tasks indented underneath. Check or uncheck PMs (a parent toggles all its tasks) and uncheck tasks you are not doing today. **eMARS pending tasks start checked; tasks already `done` start unchecked.** If you have already ticked tasks on the PM Checklist tab, those saved selections win instead. **Check All Tasks** / **Clear All Tasks** toggle the whole list.
+- **Include PM task steps (instructions)** — ticked by default; prints each selected task's instruction text under the task. Uncheck for a compact check-off list.
+- **Reactive call rows** / **New work-order rows** — default **7** each (0-20).
+
+What the printed form contains:
+1. **PM Checklists** — deduplicated PM rows from the worksheet (`RowType` A/B checklist work orders + `PM` placeholders) and archived PM machines for the date. Each PM shows its checklist number, Reg-WO, eMARS date, estimate and task status counts.
+   - PMs with an eMARS checklist result print the selected tasks as tables (`Done` box, item, component, Est min, Actual, Notes), grouped by **Power Off / Power On**, with a PM actual-time / completed-by / notes line.
+   - PMs without an eMARS result (e.g. checklist number `000` or not fetched yet) print three blank task rows.
+   - A PM with tasks but none selected prints a note plus blank task rows.
+2. **Work Orders - from Worksheet** — every `RowType` W row: WO #, equipment, description (plus PM description, due date, priority, route), estimated hours, and blank actual-hours / notes columns.
+3. **Reactive Calls** — numbered blank rows (time, equipment, problem/work performed, WO #, hrs, notes/parts) for calls that are not on the worksheet.
+4. **New Work Orders to be Created** — numbered blank rows (equipment, description/problem found, priority, est. hours, notes/parts) for write-ups to enter in eMARS later.
+5. **Notes** — a ruled blank box, plus a footer with PM / task / work-order counts and print timestamp.
+
+Files are saved under `Work Tracking/Paper Templates/` (override with `WorkTracking.PaperTemplatesDirectory` in `Config.json`); the filename is `Paper-Template-<date>-<timestamp>.html`. Nothing is written to eMARS and no network calls are made — it uses the worksheet and PM archive already on disk.
 
 ---
 
