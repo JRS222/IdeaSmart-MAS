@@ -10228,6 +10228,83 @@ function ConvertFrom-eDacWorksheet {
     }
 }
 
+function ConvertFrom-PmEntityText {
+    # Decodes HTML entities left in plain-text fields returned by eMARS.
+    # eMARS stores components / categories / task text with HTML entities
+    # (e.g. "VACUUM&#47;CLEAN 1" really means "VACUUM/CLEAN 1").  The
+    # getAChecklist XML API double-escapes them, so XmlElement.InnerText still
+    # returns "&#47;" - the popup-HTML path decodes them in the browser, which
+    # is why only eMARS-fetched checklists showed the raw symbols.  Decodes up
+    # to 4 nested layers and stops as soon as nothing changes, so ordinary "&"
+    # text is left alone.
+    param([string]$Text, [switch]$CollapseWhitespace)
+    if ($null -eq $Text) { return '' }
+    $t = "$Text"
+    if ($t.Length -eq 0) { return '' }
+    for ($i = 0; $i -lt 4; $i++) {
+        if ($t -notmatch '&(?:[a-zA-Z][a-zA-Z0-9]{1,12}|#\d{1,7}|#x[0-9a-fA-F]{1,6});') { break }
+        $d = [System.Net.WebUtility]::HtmlDecode($t)
+        if ($d -eq $t) { break }
+        $t = $d
+    }
+    if ($CollapseWhitespace) { $t = ($t -replace '\s+', ' ').Trim() }
+    return $t
+}
+
+function ConvertFrom-PmEntityHtml {
+    # Undoes one or more layers of double-encoded entities inside an HTML
+    # fragment (e.g. "&amp;#47;" -> "&#47;" -> "/" in the browser) while
+    # leaving single-encoded markup alone.
+    param([string]$Html)
+    $t = "$Html"
+    for ($i = 0; $i -lt 3; $i++) {
+        $d = [regex]::Replace($t, '&amp;(#\d{1,7}|#x[0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,12});', '&$1;')
+        if ($d -eq $t) { break }
+        $t = $d
+    }
+    return $t
+}
+
+function Repair-PmChecklistHtmlEntities {
+    # Normalises HTML-entity artifacts in a parsed checklist object IN PLACE.
+    # Returns $true when anything changed.  Called by the parsers and by
+    # Load-PmMachines to heal archives fetched before the parser fix.
+    param($Parsed)
+    $changed = $false
+    if ($null -eq $Parsed) { return $false }
+    if ($Parsed.PSObject.Properties['Meta'] -and $Parsed.Meta) {
+        foreach ($f in @('Acronym', 'EquipmentNo', 'ChecklistNo', 'SiteName', 'Skills', 'Type', 'ClassCode', 'IdNumber', 'WorkCode')) {
+            if ($Parsed.Meta.PSObject.Properties[$f]) {
+                $old = "$($Parsed.Meta.$f)"
+                $new = ConvertFrom-PmEntityText -Text $old -CollapseWhitespace
+                if ($new -ne $old) { $Parsed.Meta.$f = $new; $changed = $true }
+            }
+        }
+    }
+    if (-not $Parsed.PSObject.Properties['Tasks'] -or $null -eq $Parsed.Tasks) { return $changed }
+    foreach ($t in @($Parsed.Tasks)) {
+        if ($null -eq $t) { continue }
+        foreach ($f in @('Component', 'ItemNo', 'MinSkillLevel', 'BypassCode', 'DueDate')) {
+            if ($t.PSObject.Properties[$f]) {
+                $old = "$($t.$f)"
+                $new = ConvertFrom-PmEntityText -Text $old -CollapseWhitespace
+                if ($new -ne $old) { $t.$f = $new; $changed = $true }
+            }
+        }
+        if ($t.PSObject.Properties['InstructionText']) {
+            $old = "$($t.InstructionText)"
+            $new = ConvertFrom-PmEntityText -Text $old
+            if ($new -ne $old) { $t.InstructionText = $new; $changed = $true }
+        }
+        if ($t.PSObject.Properties['InstructionHtml']) {
+            $old = "$($t.InstructionHtml)"
+            $new = ConvertFrom-PmEntityHtml -Html $old
+            if ($new -ne $old) { $t.InstructionHtml = $new; $changed = $true }
+        }
+    }
+    return $changed
+}
+
 function Get-SafeCellText {
     param($Cells, [int]$Index)
     if ($null -eq $Cells)         { return '' }
@@ -10346,23 +10423,26 @@ function ConvertFrom-PmChecklist {
                 $cells = $trows.item($r).getElementsByTagName("td")
                 if ($null -eq $cells -or $cells.length -lt 7) { continue }
 
-                $itemNo = Get-SafeCellText -Cells $cells -Index 0
+                $itemNo = ConvertFrom-PmEntityText -Text (Get-SafeCellText -Cells $cells -Index 0) -CollapseWhitespace
                 if ([string]::IsNullOrWhiteSpace($itemNo)) { continue }
 
-                $componentText = Get-SafeCellText -Cells $cells -Index 1
+                # eMARS component cells can carry HTML entities (VACUUM&#47;CLEAN);
+                # normalise them (incl. double-encoded values) before storing.
+                $componentText = ConvertFrom-PmEntityText -Text (Get-SafeCellText -Cells $cells -Index 1) -CollapseWhitespace
                 $estText       = Get-SafeCellText -Cells $cells -Index 2
-                $skillText     = Get-SafeCellText -Cells $cells -Index 3
-                $bypassText    = Get-SafeCellText -Cells $cells -Index 4
-                $dueDateText   = Get-SafeCellText -Cells $cells -Index 5
+                $skillText     = ConvertFrom-PmEntityText -Text (Get-SafeCellText -Cells $cells -Index 3) -CollapseWhitespace
+                $bypassText    = ConvertFrom-PmEntityText -Text (Get-SafeCellText -Cells $cells -Index 4) -CollapseWhitespace
+                $dueDateText   = ConvertFrom-PmEntityText -Text (Get-SafeCellText -Cells $cells -Index 5) -CollapseWhitespace
 
                 $estMin = 0
                 if ($estText -match '[\d.]+') { $estMin = [int][double]$matches[0] }
 
-                $rawHtml = Get-SafeCellHtml -Cells $cells -Index 6
+                $rawHtml = ConvertFrom-PmEntityHtml -Html (Get-SafeCellHtml -Cells $cells -Index 6)
                 $cleanText = $rawHtml -replace '(?i)<br\s*/?>', "`n"
                 $cleanText = $cleanText -replace '(?i)</(p|li|ol|ul|div|h\d)>', "`n"
                 $cleanText = $cleanText -replace '(?s)<[^>]+>', ''
                 $cleanText = [System.Net.WebUtility]::HtmlDecode($cleanText)
+                $cleanText = ConvertFrom-PmEntityText -Text $cleanText
                 $cleanText = $cleanText -replace '[ \t]+', ' '
                 $cleanText = ($cleanText -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join "`n"
 
@@ -13634,25 +13714,30 @@ function ConvertFrom-EmarsChecklistXml {
                 $instHtml = [System.Net.WebUtility]::HtmlDecode($instNode.InnerXml)
             }
             $instHtml = $instHtml -replace '&#0?39;', "'"
+            $instHtml = ConvertFrom-PmEntityHtml -Html $instHtml
         }
 
         $instText = $instHtml -replace '(?i)<br\s*/?>', "`n"
         $instText = $instText -replace '(?i)</(p|li|ol|ul|div|h\d)>', "`n"
         $instText = $instText -replace '(?s)<[^>]+>', ''
         $instText = [System.Net.WebUtility]::HtmlDecode($instText)
+        $instText = ConvertFrom-PmEntityText -Text $instText
         $instText = $instText -replace '[ \t]+', ' '
         $instText = ($instText -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join "`n"
 
         # The popup shows "COMPONENT - CATEGORY" in one cell.
-        $component = Get-EmarsField -Row $r -Names @('COMPONENT', 'PARTDESC', 'COMPONENTDESC') -Index 1
-        $cat       = Get-EmarsField -Row $r -Names @('CAT', 'CATEGORY') -Index 16
+        # eMARS stores components/categories with HTML entities (e.g.
+        # "VACUUM&#47;CLEAN 1" = "VACUUM/CLEAN 1"); the getAChecklist XML API
+        # double-escapes them so InnerText still returns "&#47;".  Decode them.
+        $component = ConvertFrom-PmEntityText -Text (Get-EmarsField -Row $r -Names @('COMPONENT', 'PARTDESC', 'COMPONENTDESC') -Index 1) -CollapseWhitespace
+        $cat       = ConvertFrom-PmEntityText -Text (Get-EmarsField -Row $r -Names @('CAT', 'CATEGORY') -Index 16) -CollapseWhitespace
         if (-not [string]::IsNullOrWhiteSpace($cat) -and $component -notmatch ([regex]::Escape(" - $cat") + '$')) {
             $component = "$component - $cat"
         }
 
-        $itemNo   = Get-EmarsField -Row $r -Names @('ITEMNO', 'MMOITEMNO', 'TASKITEMNO') -Index 15
-        $skill    = Get-EmarsField -Row $r -Names @('SKILLDESC', 'SKILL') -Index 7
-        $dueDate  = Get-EmarsField -Row $r -Names @('DATE_DUE', 'DUEDATE') -Index 10
+        $itemNo   = ConvertFrom-PmEntityText -Text (Get-EmarsField -Row $r -Names @('ITEMNO', 'MMOITEMNO', 'TASKITEMNO') -Index 15) -CollapseWhitespace
+        $skill    = ConvertFrom-PmEntityText -Text (Get-EmarsField -Row $r -Names @('SKILLDESC', 'SKILL') -Index 7) -CollapseWhitespace
+        $dueDate  = ConvertFrom-PmEntityText -Text (Get-EmarsField -Row $r -Names @('DATE_DUE', 'DUEDATE') -Index 10) -CollapseWhitespace
 
         $tasks += [PSCustomObject]@{
             PowerState      = $power
@@ -13934,6 +14019,32 @@ function Load-PmMachines {
     foreach ($jsonFile in $files) {
         try {
             $data = Get-Content -Path $jsonFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+
+            # Heal archives fetched before the HTML-entity fix: task Component /
+            # InstructionText used to keep raw "&#47;" etc. from the eMARS XML API.
+            # Normalise in memory and rewrite the archive JSON (plus our canonical
+            # HTML) once so every view of the checklist is corrected.
+            $entitiesFixed = $false
+            try { $entitiesFixed = Repair-PmChecklistHtmlEntities -Parsed $data } catch { Write-Log "Load-PmMachines: entity repair skipped for $($jsonFile.Name): $($_.Exception.Message)" }
+            if ($entitiesFixed) {
+                try {
+                    Write-PmTextAtomic -Path $jsonFile.FullName -Content ($data | ConvertTo-Json -Depth 12) -Bom
+                    $htmlPath = $jsonFile.FullName -replace '\.json$', '.html'
+                    if (Test-Path -LiteralPath $htmlPath) {
+                        $htmlNow = ''
+                        try { $htmlNow = [System.IO.File]::ReadAllText($htmlPath) } catch { }
+                        # Only regenerate the canonical HTML written by the eMARS fetch;
+                        # raw eMARS popup HTML renders "&#47;" correctly in a browser.
+                        if ($htmlNow -match '^(\uFEFF)?\s*<html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body>') {
+                            $newHtml = ConvertTo-EmarsChecklistHtml -Meta $data.Meta -Tasks $data.Tasks
+                            [System.IO.File]::WriteAllText($htmlPath, $newHtml, (New-Object System.Text.UTF8Encoding($false)))
+                        }
+                    }
+                    Write-Log "Load-PmMachines: repaired HTML entities in $($jsonFile.Name) (archive JSON updated; canonical HTML regenerated when present)"
+                } catch {
+                    Write-Log "Load-PmMachines: could not rewrite $($jsonFile.Name) - $($_.Exception.Message) (normalized in memory only)"
+                }
+            }
 
             $dt = [DateTime]::MinValue
             if (-not [string]::IsNullOrWhiteSpace($data.Meta.ChecklistDate)) {

@@ -525,6 +525,8 @@ Selections persist in a per-checklist `.session.json` sidecar.
 
 Tasks fetched from eMARS also record their eMARS status (`Status`: `pending` / `done`) in the archive JSON. **Create Paper Template** (Actions tab) uses it to preselect the pending tasks for the day's printed form.
 
+Task **components and instruction text** fetched from eMARS now decode HTML entities (`VACUUM&#47;CLEAN` → `VACUUM/CLEAN`). The eMARS XML API double-escapes them, which is why older eMARS-fetched checklists (not ones pasted from the popup) showed `&#47;` and similar artifacts in component names. Existing archives are healed automatically the first time `Load-PmMachines` reads them (the JSON and our canonical HTML are rewritten; raw eMARS popup HTML is left alone because browsers decode entities themselves) — look for `Load-PmMachines: repaired HTML entities in <file>` in `UI.log`. Semicolons in eMARS instruction text (e.g. `Generate; print; or view…`) are how eMARS stores the text — the raw popup HTML has them too — so they are not a parsing artifact.
+
 ### Weekly Worksheet
 
 Works with the eDAC **Weekly Assignment Worksheet**.
