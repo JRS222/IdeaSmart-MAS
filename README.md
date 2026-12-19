@@ -510,22 +510,23 @@ Manages the PM checklists you pull from eDAC.
 - **+ Import PM Checklist** — paste the raw HTML of a checklist popup; it's parsed, archived as `<ACRONYM>_<MNO>_<CHECKNO>_<YYYY-MM-DD>.{html,json}`, and displayed.
 - **Scan Archive** — reparses any non-canonical HTML in the archive folder and collapses duplicates.
 - **Reload** — re-reads all JSONs from disk.
-- **Set default tasks for <MMO No>** — opens a picker for the selected machine tab's tasks and saves the tasks you normally do for that **MMO No** (e.g. `MMO-047-26`) in `Work Tracking/PM Default Tasks.json`. Defaults are keyed by MMO No, so several people/routes on the same machine keep separate sets. On the **paper template**, a default task is pre-checked only when it is present in that MMO's checklist (same item number + task name) **and due on the day being prepared** — and only when you have not ticked specific tasks on the PM Checklist tab (those ticks always win). Save with nothing checked to clear an MMO's defaults.
+- **Set default tasks for <MMO No>** — opens a picker for the selected machine tab's tasks and saves the tasks you normally do for that **MMO No** (e.g. `MMO-047-26`) in `Work Tracking/PM Default Tasks.json`. Defaults are keyed by MMO No, so several people/routes on the same machine keep separate sets. A default task is **preticked on the PM Checklist tab** and **pre-checked on the paper template** whenever it is present in that MMO's checklist (same item number + task name) **and due that day** (overdue/blank/other-day tasks are not auto-ticked). Explicit PM-tab entries — a tick or an untick — always win over defaults; tasks you have not touched follow the defaults. Saving the dialog reloads the PM tab so the pretick updates; save with nothing checked to clear an MMO's defaults.
 - **Send Checklist** — pushes the selected date's completed tasks to the Historian as one event per machine.
 - **Date picker** / **Today** — filters the machine tabs.
 - **Open Archive Folder** — opens the archive directory.
 
 Each machine is a tab. The task grid supports:
-- Checkbox to mark a task complete.
+- Checkbox to mark a task complete / include it on the day's paper template (MMO default tasks are preticked; see above).
 - Double-click to open the task editor (mark complete, override estimated time, read the full instruction).
-- Row coloring:
-  - 🟧 **Orange** — overdue + Power Off
-  - 🟩 **Green** — overdue + Power On
+- **Overdue highlighting**: the **Due** column shows `OVERDUE` in bold red for tasks due before today (or `TODAY` in bold blue for tasks due today), and the totals line turns red with an `N overdue` count (overdue tasks not yet ticked). Row shading:
+  - 🟧 **Orange** — overdue (due before today) + Power Off
+  - 🟩 **Green** — overdue (due before today) + Power On
+  - 🟦 **Light blue** — due today
   - 🟨 **Yellow** — future due date
 
 Selections persist in a per-checklist `.session.json` sidecar.
 
-Each archive also records the checklist's **MMO No** (`MMO-047-26`) from the popup header / eMARS machine description (archived HTML is scanned on load for pasted checklists; older API-fetched archives that predate this are resolved from eMARS when you click **Set default tasks for <MMO No>** — offline, the button falls back to the machine name). Tasks fetched from eMARS also record their eMARS status (`Status`: `pending` / `done`) in the archive JSON; the paper template now defaults from your PM-tab ticks or the MMO's saved default tasks, not from eMARS pending status.
+Each archive also records the checklist's **MMO No** (`MMO-047-26`) from the popup header / eMARS machine description (archived HTML is scanned on load for pasted checklists; older API-fetched archives that predate this are resolved from eMARS when you click **Set default tasks for <MMO No>** — offline, the button falls back to the machine name). Tasks fetched from eMARS also record their eMARS status (`Status`: `pending` / `done`) in the archive JSON; the paper template now defaults from your PM-tab state or the MMO's saved default tasks, not from eMARS pending status.
 
 Task **components and instruction text** fetched from eMARS now decode HTML entities (`VACUUM&#47;CLEAN` → `VACUUM/CLEAN`). The eMARS XML API double-escapes them, which is why older eMARS-fetched checklists (not ones pasted from the popup) showed `&#47;` and similar artifacts in component names. Existing archives are healed automatically the first time `Load-PmMachines` reads them (the JSON and our canonical HTML are rewritten; raw eMARS popup HTML is left alone because browsers decode entities themselves) — look for `Load-PmMachines: repaired HTML entities in <file>` in `UI.log`. Semicolons in eMARS instruction text (e.g. `Generate; print; or view…`) are how eMARS stores the text — the raw popup HTML has them too — so they are not a parsing artifact.
 
@@ -611,17 +612,18 @@ Reports can be copied to the clipboard or saved under `Work Tracking/Reports/`.
 
 The dialog:
 - **Date** — defaults to the PM Checklist sub-tab's date (then the worksheet date, then today). Changing it reloads the PMs and work orders for that day.
-- **PM / task list** — one checked row per PM, with its checklist tasks indented underneath. **Tasks you ticked on the PM Checklist tab start checked** (from the checklist's `.session.json`). If you haven't ticked any, the **MMO's saved default tasks** (set with **Set default tasks for <MMO No>** in the PM panel) that are present in the checklist and due that day start checked; if there are none, nothing is checked — pick the ones you intend to do here. Check or uncheck PMs (a parent toggles all its tasks; checking a task while its PM is unchecked re-checks that PM without changing the other tasks). **Check All Tasks** / **Clear All Tasks** toggle the whole list.
+- **PM / task list** — one checked row per PM, with its checklist tasks indented underneath. It starts out matching the PM Checklist tab: **explicit ticks/untick there win**, and untouched **MMO default tasks** (set with **Set default tasks for <MMO No>** in the PM panel) that are present in the checklist and due that day are checked; if there are none, nothing is checked — pick the ones you intend to do here. Check or uncheck PMs (a parent toggles all its tasks; checking a task while its PM is unchecked re-checks that PM without changing the other tasks). **Check All Tasks** / **Clear All Tasks** toggle the whole list.
 - **Include PM task steps (instructions)** — ticked by default; prints each selected task's instruction text under the task. Uncheck for a compact check-off list.
 - **Breaks to show** — default = the number of entries in your configured break schedule (**7** with the default Work Budget: Startup, Paid Break 1, Lunch, Wash-up (lunch), Paid Break 2, Wash-up (end), Paperwork; falls back to 4 when none are configured), 0-20. The first rows print the configured break names plus their default minutes; extra rows are blank.
 - **Reactive call rows** / **New work-order rows** — default **7** each (0-20).
 
 What the printed form contains:
 - **Header** — date, site, technician, printed timestamp. The site is resolved from your saved eMARS site/subsite ID against the parsed site list (e.g. site `345` → `PITTSBURGH PDC, PA, 15290-9710`; falls back to the archive's site name).
-1. **PM Checklists** — deduplicated PM rows from the worksheet (`RowType` A/B checklist work orders + `PM` placeholders) and archived PM machines for the date. Each PM shows its **Checklist No. with frequency** (e.g. `Checklist No. 37860213 (Freq D)`), Reg-WO, checklist date, estimate, and task/selection counts.
-   - Selected tasks print as tables (`Done` box, item, component, Est, Actual, Notes), grouped by **Power Off / Power On**. Task estimates print in minutes under an hour and `h + min` over an hour (e.g. `16 min`, `1 h 10 min`); PM totals print decimal hours plus the `h + min` conversion (`6.4 h (6 h 24 min)`), or minutes only when under an hour (`30 min`).
+1. **PM Checklists** — deduplicated PM rows from the worksheet (`RowType` A/B checklist work orders + `PM` placeholders) and archived PM machines for the date. Each PM shows its **Checklist No. with frequency** (e.g. `Checklist No. 37860213 (Freq D)`), Reg-WO, the worksheet assignment **Due** date (e.g. `Due 9/25/2026`), checklist date, estimate, task/selection counts, and an `N overdue` count when any task is past due.
+   - Selected tasks print as tables (`Done` box, item, component, **Due**, Est, Actual, Notes), grouped by **Power Off / Power On**. Task estimates print in minutes under an hour and `h + min` over an hour (e.g. `16 min`, `1 h 10 min`); PM totals print decimal hours plus the `h + min` conversion (`6.4 h (6 h 24 min)`), or minutes only when under an hour (`30 min`).
+   - **Due dates**: each task shows its due date (`M/d/yyyy`). Tasks due before the template day get a red bold **OVERDUE** marker and a light-red row; tasks due that day print normally.
    - PMs with no tasks selected (including PMs with no checklist yet) simply print blank task rows for handwriting.
-2. **Work Orders** — every `RowType` W row: WO #, equipment, description (plus PM description, due date, priority), estimated hours (same hours/minutes conversion), and blank actual-hours / notes columns. The stray trailing backtick eDAC appends to priority/frequency codes is stripped; Route is not printed.
+2. **Work Orders** — every `RowType` W row: WO #, equipment, description (plus PM description and priority), a dedicated **Due** column (date; red bold **OVERDUE** + light-red row when past due), estimated hours (same hours/minutes conversion), and blank actual-hours / notes columns. The stray trailing backtick eDAC appends to priority/frequency codes is stripped; Route is not printed.
 3. **Reactive Calls** — numbered blank rows (time, equipment, problem/work performed, WO #, hrs, notes/parts).
 4. **New Work Orders to be Created** — numbered blank rows (equipment, description/problem found, priority, est. hours, notes/parts).
 5. **Breaks / Non-Work Time** — numbered rows (count = *Breaks to show*) showing the configured break names and default minutes, with blank Start / End / Min / Notes columns. Set *Breaks to show* to 0 to omit the section.

@@ -14881,25 +14881,31 @@ function Show-PmTaskEditor {
 
 function Get-PmTaskRowColor {
     # Returns a [System.Drawing.Color] for the row, or $null to leave default.
-    #  overdue + Power Off -> orange
-    #  overdue + Power On  -> green
-    #  future  (either)    -> yellow
+    #  overdue (due before today) + Power Off -> orange
+    #  overdue (due before today) + Power On  -> green
+    #  due today (either)                      -> light blue
+    #  future (either)                         -> yellow
+    # The Due column additionally gets a bold red "OVERDUE" (or blue "TODAY") marker.
     param($Task, [DateTime]$Today)
 
     if ([string]::IsNullOrWhiteSpace($Task.DueDate)) { return $null }
 
-    $due = [DateTime]::MinValue
-    try { $due = [DateTime]$Task.DueDate } catch { return $null }
+    $due = $null
+    try { $due = ConvertTo-PmTaskDueDate -Text "$($Task.DueDate)" } catch { }
+    if ($null -eq $due) { return $null }
 
-    $overdue   = $due.Date -le $Today.Date
+    $overdue   = $due.Date -lt $Today.Date
+    $dueToday  = $due.Date -eq $Today.Date
     $isPowerOn = ($Task.PowerState -eq 'Power On')
 
     if ($overdue) {
         if ($isPowerOn) { return [System.Drawing.Color]::FromArgb(200, 235, 200) }   # green
         else            { return [System.Drawing.Color]::FromArgb(255, 205, 155) }   # orange
-    } else {
-        return [System.Drawing.Color]::FromArgb(255, 245, 190)                        # yellow
     }
+    if ($dueToday) {
+        return [System.Drawing.Color]::FromArgb(214, 234, 248)                        # light blue
+    }
+    return [System.Drawing.Color]::FromArgb(255, 245, 190)                            # yellow
 }
 
 function Set-PmTaskRowColors {
@@ -17653,6 +17659,30 @@ function Refresh-PmMachineTabs {
             $m | Add-Member -NotePropertyName State -NotePropertyValue $sess.Selections -Force
         }
 
+        # Pretick the MMO's default tasks (present + same item/name + due on the
+        # checklist day) for tasks the user has NOT explicitly ticked or unticked.
+        # These in-memory ticks are not written to the session until the user
+        # interacts, so changing defaults still updates untouched tasks.
+        try {
+            $preDay = if ($m.SortDate -and $m.SortDate -ne [DateTime]::MinValue) { $m.SortDate.Date } else { $selected.Date }
+            $preMap = Get-PmEffectiveTaskSelection -Machine $m -Tasks @($m.Parsed.Tasks) -Day $preDay -State $m.State
+            foreach ($preId in @($preMap.Keys)) {
+                if ($preMap[$preId] -and -not $m.State.ContainsKey($preId)) {
+                    $m.State[$preId] = @{
+                        Selected             = $true
+                        CustomTimeMin        = $null
+                        TimerState           = 'idle'
+                        TimerStartedAt       = $null
+                        TimerPausedAt        = $null
+                        TimerPausedTotalSecs = 0
+                        TimerEndedAt         = $null
+                    }
+                }
+            }
+        } catch {
+            Write-Log "Refresh-PmMachineTabs: default-task pretick failed for $($m.MachineId): $($_.Exception.Message)"
+        }
+
         $tab = New-Object System.Windows.Forms.TabPage
         $tab.Text = "$($m.MachineId)  ($($m.TaskCount))"
         $tab.Tag = $m
@@ -17715,13 +17745,14 @@ function Refresh-PmMachineTabs {
         $lv.Columns.Add("Skill", 60)     | Out-Null
         $lv.Columns.Add("Est", 50)       | Out-Null
         $lv.Columns.Add("Time", 60)      | Out-Null
-        $lv.Columns.Add("Due", 90)       | Out-Null
+        $lv.Columns.Add("Due", 155)      | Out-Null
         $lv.Columns.Add("Timer", 110)    | Out-Null   # index 8
         Set-ListViewStyle -ListView $lv
         $lv.Tag = $m          # for event handlers
 
         $doneCount = 0
         $selectedMinutes = 0
+        $overduePending = 0
 
         foreach ($task in @($m.Parsed.Tasks)) {
             $e = $m.State[$task.ItemNo]
@@ -17733,6 +17764,9 @@ function Refresh-PmMachineTabs {
                 $doneCount++
                 $selectedMinutes += $displayMin
             }
+            $dueInfo = Get-PmDueDisplayInfo -DueText "$($task.DueDate)" -Day (Get-Date).Date
+            $dueText = if ($dueInfo.Overdue) { "$($dueInfo.Text)  OVERDUE" } elseif ($dueInfo.DueToday) { "$($dueInfo.Text)  TODAY" } else { $dueInfo.Text }
+            if ($dueInfo.Overdue -and -not $isDone) { $overduePending++ }
 
             $it = New-Object System.Windows.Forms.ListViewItem("")
             $it.Checked = $isDone
@@ -17742,7 +17776,7 @@ function Refresh-PmMachineTabs {
             $it.SubItems.Add("$($task.MinSkillLevel)") | Out-Null
             $it.SubItems.Add("$($task.EstTimeMin)")    | Out-Null
             $it.SubItems.Add("$displayMin")            | Out-Null
-            $it.SubItems.Add("$($task.DueDate)")       | Out-Null
+            $it.SubItems.Add($dueText)                 | Out-Null
             # Timer column
             $tState = Get-PmTaskTimerState -Entry $e
             $tSec = Get-PmTaskTimerElapsedSeconds -Entry $e
@@ -17758,11 +17792,17 @@ function Refresh-PmMachineTabs {
 
             $rowColor = Get-PmTaskRowColor -Task $task -Today (Get-Date).Date
             Set-PmTaskRowColors -Item $it -RowColor $rowColor -TimeIsOverridden $isOverridden
+            if ($dueInfo.Overdue -or $dueInfo.DueToday) {
+                $it.UseItemStyleForSubItems = $false
+                $it.SubItems[7].Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+                $it.SubItems[7].ForeColor = if ($dueInfo.Overdue) { [System.Drawing.Color]::FromArgb(176, 58, 46) } else { [System.Drawing.Color]::FromArgb(31, 97, 141) }
+            }
 
             $lv.Items.Add($it) | Out-Null
         }
 
-        $totals.Text = "Done: $doneCount of $($m.TaskCount)  •  $([Math]::Round($selectedMinutes/60.0, 2)) h"
+        $totals.Text = "Done: $doneCount of $($m.TaskCount)  •  $([Math]::Round($selectedMinutes/60.0, 2)) h" + $(if ($overduePending -gt 0) { "  •  $overduePending overdue" } else { '' })
+        if ($overduePending -gt 0) { $totals.ForeColor = [System.Drawing.Color]::FromArgb(176, 58, 46) }
 
 
         $lv.Add_ItemChecked({
@@ -17970,7 +18010,13 @@ function Setup-PmChecklistSubTab {
             $resolvedMmo = Resolve-PmMachineMmoNo -Machine $m
             if ($resolvedMmo) { Update-PmDefaultTasksButton }
             $savedEntry = Show-PmDefaultTasksDialog -Machine $m
-            if ($null -ne $savedEntry) { Update-PmDefaultTasksButton }
+            if ($null -ne $savedEntry) {
+                # Reload + refresh so the PM tab pretick picks up the new defaults
+                # (in-memory pretick entries are rebuilt; explicit session ticks stay).
+                $script:pmMachines = Load-PmMachines
+                Refresh-PmMachineTabs
+                Update-PmDefaultTasksButton
+            }
         } catch {
             Write-Log "Set default tasks failed: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show("Set default tasks failed:`r`n$($_.Exception.Message)", "Error", "OK", "Error")
@@ -23861,9 +23907,9 @@ function Update-PmDefaultTasksButton {
 
 function Show-PmDefaultTasksDialog {
     # "Set default tasks for <MMO No>": pick the tasks this user normally does
-    # for that MMO number.  The paper template checks them automatically when
-    # present in the checklist AND due on the day being prepared (unless tasks
-    # were ticked on the PM Checklist tab, which always win).
+    # for that MMO number.  They are preticked on the PM Checklist tab and
+    # pre-checked on the paper template when present in the checklist AND due
+    # on that day (explicit ticks/untick on the PM Checklist tab always win).
     param($Machine)
 
     if ($null -eq $Machine) { return $null }
@@ -23899,6 +23945,10 @@ function Show-PmDefaultTasksDialog {
         }
     }
 
+    # "Overdue" in the picker is relative to the checklist's own date.
+    $refDay = (Get-Date).Date
+    if ($Machine.SortDate -and $Machine.SortDate -ne [DateTime]::MinValue) { $refDay = $Machine.SortDate.Date }
+
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Set default tasks for $($keyInfo.Label)"
     $form.ClientSize = New-Object System.Drawing.Size(804, 560)
@@ -23919,16 +23969,16 @@ function Show-PmDefaultTasksDialog {
 
     $kind = if ($keyInfo.MmoNo) { 'MMO' } else { 'PM' }
     $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = "Check the tasks you normally do for this $kind. They are pre-checked on the paper template when present in the checklist and due that day - unless you have ticked specific tasks on the PM Checklist tab. Save with nothing checked to clear them."
+    $lblHint.Text = "Check the tasks you normally do for this $kind. They are preticked on the PM Checklist tab and pre-checked on the paper template when present and due that day (explicit PM-tab ticks/untick win). Overdue tasks are highlighted; save with nothing checked to clear."
     $lblHint.Location = New-Object System.Drawing.Point(12, 38)
-    $lblHint.Size = New-Object System.Drawing.Size(780, 34)
+    $lblHint.Size = New-Object System.Drawing.Size(780, 48)
     $lblHint.Anchor = 'Top,Left,Right'
     $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(90, 100, 115)
     $form.Controls.Add($lblHint)
 
     $lv = New-Object System.Windows.Forms.ListView
-    $lv.Location = New-Object System.Drawing.Point(12, 78)
-    $lv.Size = New-Object System.Drawing.Size(780, 420)
+    $lv.Location = New-Object System.Drawing.Point(12, 92)
+    $lv.Size = New-Object System.Drawing.Size(780, 406)
     $lv.Anchor = 'Top,Left,Right,Bottom'
     $lv.View = 'Details'
     $lv.CheckBoxes = $true
@@ -23937,18 +23987,30 @@ function Show-PmDefaultTasksDialog {
     $lv.HideSelection = $false
     $lv.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $lv.Columns.Add("Item", 65)                 | Out-Null
-    $lv.Columns.Add("Task / Component", 420)    | Out-Null
+    $lv.Columns.Add("Task / Component", 380)    | Out-Null
     $lv.Columns.Add("Power", 75)                | Out-Null
-    $lv.Columns.Add("Due", 85)                  | Out-Null
+    $lv.Columns.Add("Due", 140)                 | Out-Null
     $lv.Columns.Add("Est", 80)                  | Out-Null
     $preChecked = 0
+    $overdueTotal = 0
     foreach ($t in $tasks) {
         $it = New-Object System.Windows.Forms.ListViewItem("$($t.ItemNo)")
         $it.SubItems.Add("$($t.Component)") | Out-Null
         $it.SubItems.Add("$($t.PowerState)") | Out-Null
-        $it.SubItems.Add("$($t.DueDate)") | Out-Null
+        $dueInfo = Get-PmDueDisplayInfo -DueText "$($t.DueDate)" -Day $refDay
+        $dueText = if ($dueInfo.Overdue) { "$($dueInfo.Text)  OVERDUE" } elseif ($dueInfo.DueToday) { "$($dueInfo.Text)  TODAY" } else { $dueInfo.Text }
+        $it.SubItems.Add($dueText) | Out-Null
         $it.SubItems.Add((Format-PaperEstimateMinutes ([int]$t.EstTimeMin))) | Out-Null
         $it.Tag = $t
+        $it.UseItemStyleForSubItems = $false
+        if ($dueInfo.Overdue) {
+            $overdueTotal++
+            $it.SubItems[3].ForeColor = [System.Drawing.Color]::FromArgb(176, 58, 46)
+            $it.SubItems[3].Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+        } elseif ($dueInfo.DueToday) {
+            $it.SubItems[3].ForeColor = [System.Drawing.Color]::FromArgb(31, 97, 141)
+            $it.SubItems[3].Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+        }
         $isDefault = $false
         $itemKey = "$($t.ItemNo)".Trim()
         if ($itemKey -and $savedItems.ContainsKey($itemKey)) {
@@ -23966,7 +24028,7 @@ function Show-PmDefaultTasksDialog {
     $form.Controls.Add($lv)
 
     $lblSummary = New-Object System.Windows.Forms.Label
-    $lblSummary.Text = "$preChecked of $($tasks.Count) task(s) checked"
+    $lblSummary.Text = "$preChecked of $($tasks.Count) task(s) checked" + $(if ($overdueTotal -gt 0) { "  •  $overdueTotal overdue" } else { '' })
     $lblSummary.Location = New-Object System.Drawing.Point(12, 512)
     $lblSummary.AutoSize = $true
     $lblSummary.Anchor = 'Bottom,Left'
@@ -23977,13 +24039,13 @@ function Show-PmDefaultTasksDialog {
     $updateSummary = {
         $n = 0
         foreach ($it in $lv.Items) { if ($it.Checked) { $n++ } }
-        $lblSummary.Text = "$n of $($lv.Items.Count) task(s) checked"
+        $lblSummary.Text = "$n of $($lv.Items.Count) task(s) checked" + $(if ($overdueTotal -gt 0) { "  •  $overdueTotal overdue" } else { '' })
     }.GetNewClosure()
 
     $lv.Add_ItemChecked({
         $n = 0
         foreach ($it in $lv.Items) { if ($it.Checked) { $n++ } }
-        $lblSummary.Text = "$n of $($lv.Items.Count) task(s) checked"
+        $lblSummary.Text = "$n of $($lv.Items.Count) task(s) checked" + $(if ($overdueTotal -gt 0) { "  •  $overdueTotal overdue" } else { '' })
     }.GetNewClosure())
 
     $btnAll = New-Button "Check All" ({
@@ -24032,7 +24094,7 @@ function Show-PmDefaultTasksDialog {
                 if ($picked.Count -eq 0) {
                     $msg = "Cleared default tasks for $($keyInfo.Label)."
                 } else {
-                    $msg = "Saved $($picked.Count) default task(s) for $($keyInfo.Label).`r`n`r`nThey are checked on the paper template when present in the checklist and due that day."
+                    $msg = "Saved $($picked.Count) default task(s) for $($keyInfo.Label).`r`n`r`nThey are preticked on the PM Checklist tab and pre-checked on the paper template when present in the checklist and due that day."
                 }
                 [System.Windows.Forms.MessageBox]::Show($msg, "Default Tasks Saved", "OK", "Information")
             }
@@ -24060,38 +24122,50 @@ function Show-PmDefaultTasksDialog {
     return $result
 }
 
-function Get-PaperTemplateDefaultTaskSelection {
-    # Default task selection for a PM in the paper template:
-    #   1) Tasks ticked on the PM Checklist tab (.session.json) always win.
-    #   2) Otherwise the MMO's saved default tasks ("Set default tasks for
-    #      <MMO No>" in the PM panel) apply to tasks with the same item number
-    #      + task name that are present in this checklist AND due on the day
-    #      being prepared.
-    #   3) Otherwise nothing is checked.
-    param($Machine, [object[]]$Tasks, [DateTime]$Date = [DateTime]::MinValue)
+function Get-PmDueDisplayInfo {
+    # Normalises a task/work-order due date and says whether it is overdue or
+    # due on the reference day.  Empty/unparseable text is left as-is and never
+    # counted as overdue.
+    param([string]$DueText, [DateTime]$Day = [DateTime]::MinValue)
+    $raw = "$DueText".Trim()
+    $d = $null
+    try { $d = ConvertTo-PmTaskDueDate -Text $raw } catch { }
+    $text = if ($null -ne $d) { $d.ToString('M/d/yyyy') } else { $raw }
+    $overdue = $false; $dueToday = $false
+    if ($null -ne $d -and $Day -ne [DateTime]::MinValue) {
+        $overdue  = ($d.Date -lt $Day.Date)
+        $dueToday = ($d.Date -eq $Day.Date)
+    }
+    return [pscustomobject]@{ Text = $text; Date = $d; Overdue = $overdue; DueToday = $dueToday }
+}
 
-    $sel = New-Object System.Collections.ArrayList
+function Get-PmEffectiveTaskSelection {
+    # Per-task ticked state shared by the PM Checklist tab (pretick) and the
+    # paper template, so both show the same thing:
+    #   - a saved PM-tab session entry (ticked OR unticked) always wins;
+    #   - otherwise the MMO's default task is ticked when present (same item
+    #     number + task name) and due on $Day;
+    #   - otherwise unticked.
+    # Returns an ordered map ItemNo -> [bool].
+    param($Machine, [object[]]$Tasks, [DateTime]$Day = [DateTime]::MinValue, $State = $null)
+    $map = [ordered]@{}
     $tasks = @($Tasks)
-    if ($tasks.Count -eq 0 -or -not $Machine) { return ,$sel.ToArray() }
+    if ($tasks.Count -eq 0 -or -not $Machine) { return ,$map }
 
-    # 1) explicit PM-tab ticks
-    try {
-        $sess = Get-PmSession -Machine $Machine
-        if ($sess -and $sess.Selections) {
-            foreach ($t in $tasks) {
-                $e = $sess.Selections["$($t.ItemNo)"]
-                if ($e -and $e.Selected) { [void]$sel.Add("$($t.ItemNo)") }
-            }
-            if ($sel.Count -gt 0) { return ,$sel.ToArray() }
-        }
-    } catch { }
+    $sess = $State
+    if ($null -eq $sess) {
+        try {
+            $s = Get-PmSession -Machine $Machine
+            if ($s) { $sess = $s.Selections }
+        } catch { }
+    }
+    if ($null -eq $sess) { $sess = @{} }
 
-    # 2) per-MMO default tasks: present in the checklist and due on the same day
+    $defaults = @{}
     try {
         $keyInfo = Get-PmDefaultTaskKeyForMachine -Machine $Machine
         $def = Get-PmDefaultTasksForMmo -Key $keyInfo.Key
-        if ($def -and $def.PSObject.Properties['Tasks'] -and @($def.Tasks).Count -gt 0) {
-            $savedItems = @{}
+        if ($def -and $def.PSObject.Properties['Tasks']) {
             foreach ($dt in @($def.Tasks)) {
                 $itemKey = ''
                 if ($dt.PSObject.Properties['ItemNo']) { $itemKey = "$($dt.ItemNo)".Trim() }
@@ -24099,23 +24173,58 @@ function Get-PaperTemplateDefaultTaskSelection {
                 $ck = ''
                 if ($dt.PSObject.Properties['ComponentKey'] -and "$($dt.ComponentKey)".Trim()) { $ck = "$($dt.ComponentKey)".Trim().ToUpperInvariant() }
                 elseif ($dt.PSObject.Properties['Component']) { $ck = ConvertTo-PmTaskMatchKey -Text "$($dt.Component)" }
-                $savedItems[$itemKey] = $ck
-            }
-            foreach ($t in $tasks) {
-                $itemKey = "$($t.ItemNo)".Trim()
-                if (-not $itemKey -or -not $savedItems.ContainsKey($itemKey)) { continue }
-                $savedCk = $savedItems[$itemKey]
-                if ($savedCk) {
-                    $ck = ConvertTo-PmTaskMatchKey -Text "$($t.Component)"
-                    if ($ck -ne $savedCk) { continue }
-                }
-                if ($Date -ne [DateTime]::MinValue) {
-                    $due = ConvertTo-PmTaskDueDate -Text "$($t.DueDate)"
-                    if ($null -eq $due -or $due.Date -ne $Date.Date) { continue }
-                }
-                [void]$sel.Add("$($t.ItemNo)")
+                $defaults[$itemKey] = $ck
             }
         }
+    } catch { Write-Log "PM defaults: lookup failed for $($Machine.MachineId): $($_.Exception.Message)" }
+
+    foreach ($t in $tasks) {
+        $id = "$($t.ItemNo)"
+        $entry = $null
+        try { if ($sess -and $sess.ContainsKey($id)) { $entry = $sess[$id] } } catch { }
+        if ($null -ne $entry) { $map[$id] = [bool]$entry.Selected; continue }
+        $ticked = $false
+        $itemKey = "$($t.ItemNo)".Trim()
+        if ($itemKey -and $defaults.ContainsKey($itemKey)) {
+            $savedCk = $defaults[$itemKey]
+            if (-not $savedCk -or $savedCk -eq (ConvertTo-PmTaskMatchKey -Text "$($t.Component)")) {
+                if ($Day -eq [DateTime]::MinValue) { $ticked = $true }
+                else {
+                    $due = ConvertTo-PmTaskDueDate -Text "$($t.DueDate)"
+                    if ($null -ne $due -and $due.Date -eq $Day.Date) { $ticked = $true }
+                }
+            }
+        }
+        $map[$id] = $ticked
+    }
+    return ,$map
+}
+
+function Get-PaperDueCellHtml {
+    # HTML for a paper-template Due cell: normalised date, plus a red OVERDUE
+    # marker when the due date is before the template day.
+    param([string]$DueText, [DateTime]$Day, [scriptblock]$Enc)
+    $info = Get-PmDueDisplayInfo -DueText $DueText -Day $Day
+    if (-not $info.Text) { return '&nbsp;' }
+    $html = & $Enc $info.Text
+    if ($info.Overdue) { $html += '<div class="od">OVERDUE</div>' }
+    return $html
+}
+
+function Get-PaperTemplateDefaultTaskSelection {
+    # Tasks pre-checked on the paper template for a PM - exactly what the PM
+    # Checklist tab shows ticked: explicit PM-tab session entries (ticked OR
+    # unticked) win; tasks the user hasn't touched fall back to the MMO's
+    # default tasks when present and due on the day being prepared.  The PM tab
+    # pretick uses the same Get-PmEffectiveTaskSelection map.
+    param($Machine, [object[]]$Tasks, [DateTime]$Date = [DateTime]::MinValue)
+
+    $tasks = @($Tasks)
+    $sel = New-Object System.Collections.ArrayList
+    if ($tasks.Count -eq 0 -or -not $Machine) { return ,$sel.ToArray() }
+    try {
+        $map = Get-PmEffectiveTaskSelection -Machine $Machine -Tasks $tasks -Day $Date
+        foreach ($t in $tasks) { if ($map["$($t.ItemNo)"]) { [void]$sel.Add("$($t.ItemNo)") } }
     } catch {
         Write-Log "Paper template: default-task lookup failed - $($_.Exception.Message)"
     }
@@ -24307,6 +24416,10 @@ function New-PaperTemplateHtml {
     if ($BreakRows -lt 0) { $BreakRows = 0 }
     if ($BreakRows -gt 20) { $BreakRows = 20 }
 
+    # Overdue is judged against the template day (due before that day).
+    $day = [DateTime]::MinValue
+    if ($Data.PSObject.Properties['Date'] -and $Data.Date) { try { $day = ([DateTime]$Data.Date).Date } catch { } }
+
     $enc = { param($s) [System.Net.WebUtility]::HtmlEncode("$s") }
     $encLines = {
         param($s)
@@ -24337,6 +24450,9 @@ table.meta td.fill { border-bottom: 1px solid #555; min-width: 1.8in; }
 td.chk, th.chk { text-align: center; width: 0.42in; }
 td.chk { font-size: 12pt; }
 td.num, th.num { text-align: center; white-space: nowrap; }
+td.due, th.due { text-align: center; white-space: nowrap; width: 0.74in; font-size: 8.3pt; }
+.od { color: #b03a2e; font-weight: 700; font-size: 7.2pt; line-height: 1.05; letter-spacing: 0.2px; }
+tr.overdue-row td { background: #fdecea; }
 .pm { margin: 8px 0 10px; page-break-inside: auto; }
 .pm-head { font-size: 10pt; margin: 0 0 3px; page-break-after: avoid; }
 .pm-head .box { font-size: 12pt; }
@@ -24425,9 +24541,23 @@ table.breaks td { height: 0.46in; }
             $metaParts += "Freq $freq"
         }
         if ("$($pm.RegNo)".Trim()) { $metaParts += "Reg-WO $($pm.RegNo)" }
+        # Worksheet assignment due date (RowType A/B rows carry the day's due date).
+        if ($pm.PSObject.Properties['Row'] -and $pm.Row -and "$($pm.Row.DueDate)".Trim()) {
+            $assignDue = Get-PmDueDisplayInfo -DueText "$($pm.Row.DueDate)" -Day $day
+            if ($assignDue.Text) {
+                $duePart = "Due $($assignDue.Text)"
+                if ($assignDue.Overdue) { $duePart += " (OVERDUE)" }
+                $metaParts += $duePart
+            }
+        }
         if ("$($pm.ChecklistDate)".Trim()) { $metaParts += "Checklist date $($pm.ChecklistDate)" }
         $pmEstTxt = Format-PaperEstimateHours ([double]$pm.EstHours)
         if ($pmEstTxt) { $metaParts += "Est $pmEstTxt" }
+        $overdueTaskCount = 0
+        foreach ($t in $tasks) {
+            $di = Get-PmDueDisplayInfo -DueText "$($t.DueDate)" -Day $day
+            if ($di.Overdue) { $overdueTaskCount++ }
+        }
         if ($taskCount -gt 0) {
             if ($pm.HasStatus) { $metaParts += "$taskCount task(s): $pendingN pending, $doneN done" }
             else { $metaParts += "$taskCount task(s)" }
@@ -24436,26 +24566,30 @@ table.breaks td { height: 0.46in; }
                 $metaParts += "$($selected.Count) selected" + $(if ($selEstTxt) { " ($selEstTxt)" } else { '' })
             }
         }
+        if ($overdueTaskCount -gt 0) { $metaParts += "$overdueTaskCount overdue" }
 
         [void]$sb.AppendLine('<div class="pm">')
         [void]$sb.AppendLine("<div class=""pm-head""><span class=""box"">&#9744;</span> <b>$(& $enc $pm.MachineId)</b> &nbsp;<span class=""pm-meta"">$(& $enc ($metaParts -join ' | '))</span></div>")
 
         if ($selected.Count -gt 0) {
             [void]$sb.AppendLine('<table class="tasks">')
-            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
+            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="due">Due</th><th class="num">Est</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
             [void]$sb.AppendLine('<tbody>')
             $lastGroup = $null
             foreach ($t in $selected) {
                 $grp = "$($t.PowerState)".Trim()
                 if (-not $grp) { $grp = 'Tasks' }
                 if ($grp -ne $lastGroup) {
-                    [void]$sb.AppendLine("<tr class=""pgroup""><td colspan=""6"">$(& $enc $grp)</td></tr>")
+                    [void]$sb.AppendLine("<tr class=""pgroup""><td colspan=""7"">$(& $enc $grp)</td></tr>")
                     $lastGroup = $grp
                 }
                 $estMin = [int]$t.EstTimeMin
                 $estTxt = Format-PaperEstimateMinutes $estMin
                 $estCell = if ($estTxt) { & $enc $estTxt } else { '&nbsp;' }
-                [void]$sb.AppendLine("<tr class=""task""><td class=""chk"">&#9744;</td><td>$(& $enc $t.ItemNo)</td><td>$(& $enc $t.Component)</td><td class=""num"">$estCell</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
+                $taskDueInfo = Get-PmDueDisplayInfo -DueText "$($t.DueDate)" -Day $day
+                $taskDueCell = Get-PaperDueCellHtml -DueText "$($t.DueDate)" -Day $day -Enc $enc
+                $taskRowClass = if ($taskDueInfo.Overdue) { 'task overdue-row' } else { 'task' }
+                [void]$sb.AppendLine("<tr class=""$taskRowClass""><td class=""chk"">&#9744;</td><td>$(& $enc $t.ItemNo)</td><td>$(& $enc $t.Component)</td><td class=""due"">$taskDueCell</td><td class=""num"">$estCell</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
                 if ($IncludeSteps) {
                     $stepText = "$($t.InstructionText)"
                     if ([string]::IsNullOrWhiteSpace($stepText) -and $t.PSObject.Properties['InstructionHtml'] -and "$($t.InstructionHtml)".Trim()) {
@@ -24465,18 +24599,18 @@ table.breaks td { height: 0.46in; }
                         $stepText = [System.Net.WebUtility]::HtmlDecode($tmp)
                     }
                     if (-not [string]::IsNullOrWhiteSpace($stepText)) {
-                        [void]$sb.AppendLine("<tr class=""steps-row""><td></td><td></td><td colspan=""4""><div class=""steps"">$(& $encLines $stepText)</div></td></tr>")
+                        [void]$sb.AppendLine("<tr class=""steps-row""><td></td><td></td><td colspan=""5""><div class=""steps"">$(& $encLines $stepText)</div></td></tr>")
                     }
                 }
             }
             [void]$sb.AppendLine('</tbody></table>')
         } else {
             [void]$sb.AppendLine('<table class="tasks">')
-            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
+            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="due">Due</th><th class="num">Est</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
             [void]$sb.AppendLine('<tbody>')
             $blankRows = if ($taskCount -gt 0) { 2 } else { 3 }
             for ($b = 0; $b -lt $blankRows; $b++) {
-                [void]$sb.AppendLine('<tr class="task"><td class="chk">&#9744;</td><td>&nbsp;</td><td>&nbsp;</td><td class="num">&nbsp;</td><td class="num">&nbsp;</td><td>&nbsp;</td></tr>')
+                [void]$sb.AppendLine('<tr class="task"><td class="chk">&#9744;</td><td>&nbsp;</td><td>&nbsp;</td><td class="due">&nbsp;</td><td class="num">&nbsp;</td><td class="num">&nbsp;</td><td>&nbsp;</td></tr>')
             }
             [void]$sb.AppendLine('</tbody></table>')
         }
@@ -24490,22 +24624,24 @@ table.breaks td { height: 0.46in; }
     $wos = @($Data.WorkOrders)
     [void]$sb.AppendLine("<h2>Work Orders <span class=""cnt"">($($wos.Count))</span></h2>")
     [void]$sb.AppendLine('<table class="grid">')
-    [void]$sb.AppendLine('<thead><tr><th style="width:0.85in">WO #</th><th style="width:1.0in">Equipment</th><th>Description</th><th class="num" style="width:1.2in">Est</th><th class="num" style="width:0.6in">Actual h</th><th style="width:1.35in">Notes / parts</th></tr></thead>')
+    [void]$sb.AppendLine('<thead><tr><th style="width:0.82in">WO #</th><th style="width:0.95in">Equipment</th><th>Description</th><th class="due">Due</th><th class="num" style="width:1.15in">Est</th><th class="num" style="width:0.55in">Actual h</th><th style="width:1.15in">Notes / parts</th></tr></thead>')
     [void]$sb.AppendLine('<tbody>')
     if ($wos.Count -eq 0) {
-        [void]$sb.AppendLine('<tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td class="num">&nbsp;</td><td class="num">&nbsp;</td><td>&nbsp;</td></tr>')
+        [void]$sb.AppendLine('<tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td class="due">&nbsp;</td><td class="num">&nbsp;</td><td class="num">&nbsp;</td><td>&nbsp;</td></tr>')
     } else {
         foreach ($wo in $wos) {
             $woDesc = (& $enc $wo.Description)
             if ("$($wo.PmDescription)".Trim() -and "$($wo.PmDescription)" -ne "$($wo.Description)") { $woDesc += '<div class="sub">' + (& $enc $wo.PmDescription) + '</div>' }
             $woMeta = @()
-            if ("$($wo.DueDate)".Trim()) { $woMeta += "Due $($wo.DueDate)" }
             $woPrio = ConvertTo-PaperCleanCode "$($wo.Priority)"
             if ($woPrio) { $woMeta += "Prio $woPrio" }
             if ($woMeta.Count -gt 0) { $woDesc += '<div class="sub">' + (& $enc ($woMeta -join ' | ')) + '</div>' }
             $woEstTxt = Format-PaperEstimateHours ([double]$wo.EstimatedHrs)
             $woEst = if ($woEstTxt) { & $enc $woEstTxt } else { '&nbsp;' }
-            [void]$sb.AppendLine("<tr><td>$(& $enc $wo.WorkOrderNo)</td><td>$(& $enc $wo.Machine)</td><td>$woDesc</td><td class=""num"">$woEst</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
+            $woDueInfo = Get-PmDueDisplayInfo -DueText "$($wo.DueDate)" -Day $day
+            $woDueCell = Get-PaperDueCellHtml -DueText "$($wo.DueDate)" -Day $day -Enc $enc
+            $woRowClass = if ($woDueInfo.Overdue) { ' class="overdue-row"' } else { '' }
+            [void]$sb.AppendLine("<tr$woRowClass><td>$(& $enc $wo.WorkOrderNo)</td><td>$(& $enc $wo.Machine)</td><td>$woDesc</td><td class=""due"">$woDueCell</td><td class=""num"">$woEst</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
         }
     }
     [void]$sb.AppendLine('</tbody></table>')
