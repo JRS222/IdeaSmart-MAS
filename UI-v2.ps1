@@ -3762,6 +3762,14 @@ function Write-PmDiagnostics {
     $ptDir = & $resolveDir $cfg.WorkTracking.PaperTemplatesDirectory
     if (-not $ptDir -and $cfg.RootDirectory) { $ptDir = Join-Path "$($cfg.RootDirectory)" 'Work Tracking\Paper Templates' }
     Write-Log "Paper templates dir: '$ptDir' exists=$(if ($ptDir) { Test-Path $ptDir } else { $false }) html=$(if ($ptDir) { @(Get-ChildItem $ptDir -Filter '*.html' -File -ErrorAction SilentlyContinue).Count } else { 0 })"
+    $defTasksPath = ''
+    if ($cfg.WorkTracking.PSObject.Properties['PmDefaultTasksFile']) { $defTasksPath = & $resolveDir $cfg.WorkTracking.PmDefaultTasksFile }
+    if (-not $defTasksPath -and $cfg.RootDirectory) { $defTasksPath = Join-Path "$($cfg.RootDirectory)" 'Work Tracking\PM Default Tasks.json' }
+    $defMmoCount = 0
+    if ($defTasksPath -and (Test-Path -LiteralPath $defTasksPath)) {
+        try { $defStore = Get-Content -LiteralPath $defTasksPath -Raw -Encoding UTF8 | ConvertFrom-Json; if ($defStore.Mmos) { $defMmoCount = @($defStore.Mmos.PSObject.Properties).Count } } catch { }
+    }
+    Write-Log "PM default tasks: '$defTasksPath' exists=$(if ($defTasksPath) { Test-Path -LiteralPath $defTasksPath } else { $false }) mmos=$defMmoCount"
     Write-Log "===== END DIAGNOSTICS ====="
     Flush-PmLog
 }
@@ -4272,6 +4280,7 @@ function New-DefaultConfigObject {
             HistorianFile              = 'Work Tracking/Historian.jsonl'
             WeeklyWorksheetsDirectory  = 'Work Tracking/Weekly Worksheets'
             PmChecklistsDirectory      = 'Work Tracking/PM Checklists'
+            PmDefaultTasksFile         = 'Work Tracking/PM Default Tasks.json'
             ReportsDirectory           = 'Work Tracking/Reports'
             PaperTemplatesDirectory    = 'Work Tracking/Paper Templates'
             eDacUrl                    = ''
@@ -10462,9 +10471,14 @@ function ConvertFrom-PmChecklist {
             }
         }
 
+        # MMO No printed in the checklist header ("MMO No: MMO-047-26").
+        $mmoNo = ''
+        try { $mmoNo = Get-PmMmoFromText -Text $content } catch { }
+
         return [PSCustomObject]@{
             Meta = [PSCustomObject]@{
                 ChecklistNo      = $checklistNo
+                MmoNo            = $mmoNo
                 Skills           = $skills
                 GeneratedOn      = $generatedOn
                 WorkCode         = $workCode
@@ -12546,6 +12560,7 @@ function Import-PmChecklist {
         EstOpen       = $parsed.Meta.EstOpenHours
         EstDueToday   = $parsed.Meta.EstDueTodayHours
         TaskCount     = @($parsed.Tasks).Count
+        MmoNo         = "$($parsed.Meta.MmoNo)"
         HtmlPath      = $htmlPath
         JsonPath      = $jsonPath
         Parsed        = $parsed
@@ -12672,6 +12687,59 @@ function Get-EmarsField {
     return "$($node.InnerText)".Trim()
 }
 
+function ConvertTo-PmMmoNumber {
+    # Normalises an MMO number value ("mmo-047-26", "MMO 047 26",
+    # "MMO No: MMO-047-26") to "MMO-047-26"; returns '' when it isn't one.
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $t = "$Text".Trim()
+    $m = [regex]::Match($t, '^(?i)(MMO[-\s]?\d{1,5}(?:[-\s][A-Z0-9]{1,5})?)$')
+    if ($m.Success) { return (($m.Groups[1].Value -replace '\s+', '-').Trim('-').ToUpperInvariant()) }
+    return Get-PmMmoFromText -Text $t
+}
+
+function Get-PmMmoFromText {
+    # Extracts the MMO No printed in an eMARS PM checklist header
+    # ("MMO No: MMO-047-26") or a machine description / HTML fragment.
+    # Requires the "MMO No" label so instruction-text references like
+    # "MMO-104-07" are not mistaken for the checklist's own MMO number.
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $t = "$Text" -replace '(?s)<[^>]+>', ' '
+    $t = [System.Net.WebUtility]::HtmlDecode($t)
+    $m = [regex]::Match($t, '(?i)\bMMO\s*(?:No\.?|Number|#)\s*[:#]?\s*(MMO[-\s]?\d{1,5}(?:[-\s][A-Z0-9]{1,5})?)')
+    if ($m.Success) { return (($m.Groups[1].Value -replace '\s+', '-').Trim('-').ToUpperInvariant()) }
+    $m = [regex]::Match($t, '(?i)\bMMO\s*[:#]\s*(MMO[-\s]?\d{1,5}(?:[-\s][A-Z0-9]{1,5})?)')
+    if ($m.Success) { return (($m.Groups[1].Value -replace '\s+', '-').Trim('-').ToUpperInvariant()) }
+    return ''
+}
+
+function Get-EmarsRowMmoNo {
+    # Best-effort scan of an eMARS XML ROW for an MMO field/value.  eMARS has
+    # several endpoints (getAllChecklists / getOpenlist / getAChecklist) and
+    # the MMO number may ride along in a named element or an extra column;
+    # scan names and short values without looking inside instructions.
+    param($Row)
+    if ($null -eq $Row) { return '' }
+    foreach ($child in $Row.ChildNodes) {
+        if ($child.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+        $nm  = "$($child.Name)"
+        $val = "$($child.InnerText)".Trim()
+        if (-not $val) { continue }
+        if ($nm -match '(?i)MMO') {
+            $mmo = ConvertTo-PmMmoNumber -Text $val
+            if ($mmo) { return $mmo }
+        }
+        if ($nm -notmatch '(?i)STEP|INSTRUCTION|COMPONENT|CATEGORY|CAT$|NOTE|DESC') {
+            if ($val -match '(?i)^MMO[-\s]?\d' -or $val -match '(?i)\bMMO\s*(?:No\.?|Number|#)\s*[:#]?\s*MMO') {
+                $mmo = ConvertTo-PmMmoNumber -Text $val
+                if ($mmo) { return $mmo }
+            }
+        }
+    }
+    return ''
+}
+
 function Get-EmarsMachineList {
     # ecbm.ecbm_report_j.getAllChecklists -> machines for site+acronym.
     # Returns PSCustomObjects {Ptr,No,Acronym,ClassCode,SiteName}.
@@ -12713,6 +12781,7 @@ function Get-EmarsMachineList {
                     Acronym   = $acr
                     ClassCode = $cls
                     SiteName  = $siteName
+                    MmoNo     = (Get-EmarsRowMmoNo -Row $r)
                 }
             }
             if ($machines.Count -gt 0) { return $machines }
@@ -12816,6 +12885,7 @@ function Get-EmarsOpenChecklist {
                 TrackNo     = $trackno
                 OpenYn      = $openYn
                 CreatedDate = $created
+                MmoNo       = (Get-EmarsRowMmoNo -Row $r)
             }
         } catch {
             $lastError = $_.Exception.Message
@@ -13661,7 +13731,8 @@ function ConvertFrom-EmarsChecklistXml {
         [string]$SiteName,
         [string]$TrackNo,
         [string]$CreatedDate,
-        [string]$MachineDesc
+        [string]$MachineDesc,
+        [string]$MmoNo = ''
     )
 
     # Bypass codes are shown comma-joined on every row of the real
@@ -13758,8 +13829,15 @@ function ConvertFrom-EmarsChecklistXml {
         $checklistDate = (Get-Date).ToString('yyyy-MM-dd')
     }
 
+    # MMO No: explicit (from machine list / open list) -> MachineDesc -> first ROW.
+    $mmoNo = ConvertTo-PmMmoNumber -Text $MmoNo
+    if (-not $mmoNo) { $mmoNo = Get-PmMmoFromText -Text $MachineDesc }
+    if (-not $mmoNo -and @($Rows).Count -gt 0) { $mmoNo = Get-EmarsRowMmoNo -Row $Rows[0] }
+
     $meta = [PSCustomObject]@{
         ChecklistNo      = "$TrackNo"
+        MmoNo            = $mmoNo
+        MachineDesc      = "$MachineDesc"
         Skills           = 'All'
         GeneratedOn      = (Get-Date).ToString('MM/dd/yyyy HH:mm:ss')
         WorkCode         = '24'
@@ -13828,6 +13906,11 @@ function ConvertTo-EmarsChecklistHtml {
         '</table></td></tr>')
     [void]$sb.AppendLine('</table>')
     [void]$sb.AppendLine('<br>')
+
+    # --- MMO No (same header row the eCBM popup shows) ---
+    if ("$($Meta.MmoNo)".Trim()) {
+        [void]$sb.AppendLine('<table align="center" width="790" border="1"><tr><th>MMO No: ' + (Escape-Html "$($Meta.MmoNo)") + '</th></tr></table><br>')
+    }
 
     # --- task tables (Power Off, then Power On) ---
     $taskHeader = '<table cellspacing="0" cellpadding="0" border="2" rules="all" align="center" width="790">' +
@@ -13961,9 +14044,14 @@ function Import-PmChecklistFromEmars {
     }
 
     # 4) Canonical object + archive (same layout as Import-PmChecklist).
+    $mmoFromMachine = ''
+    try { if ("$($Machine.MmoNo)".Trim()) { $mmoFromMachine = "$($Machine.MmoNo)".Trim() } } catch { }
+    $mmoFromOpen = ''
+    try { if ("$($open.MmoNo)".Trim()) { $mmoFromOpen = "$($open.MmoNo)".Trim() } } catch { }
+    $mmoArg = if ($mmoFromOpen) { $mmoFromOpen } else { $mmoFromMachine }
     $parsed = ConvertFrom-EmarsChecklistXml -Rows $rows -Acronym $acr -MachinePtr $ptr `
         -MachineNo $mno -ClassCode $cls -SiteName $site -TrackNo $open.TrackNo `
-        -CreatedDate $open.CreatedDate -MachineDesc $desc
+        -CreatedDate $open.CreatedDate -MachineDesc $desc -MmoNo $mmoArg
 
     $dateStamp = "$($parsed.Meta.ChecklistDate)"
     if ([string]::IsNullOrWhiteSpace($dateStamp)) { $dateStamp = (Get-Date).ToString('yyyy-MM-dd') }
@@ -14012,13 +14100,28 @@ function Load-PmMachines {
     $dir = Get-PmArchiveDir
     if (-not (Test-Path $dir)) { return ,@() }
 
-    $files = @(Get-ChildItem -Path $dir -Filter "*.json" -File)
+    # Session sidecars (*.session.json) are not checklist archives - skip them.
+    $files = @(Get-ChildItem -Path $dir -Filter "*.json" -File | Where-Object { $_.Name -notlike '*.session.json' })
     Write-Log "Load-PmMachines: dir=$dir fileCount=$($files.Count)"
 
     $machines = @()
     foreach ($jsonFile in $files) {
         try {
             $data = Get-Content -Path $jsonFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            $htmlPath = $jsonFile.FullName -replace '\.json$', '.html'
+
+            # --- MMO No: Meta -> MachineDesc -> the archived HTML header ---
+            $mmoAdded = $false
+            $mmoNo = ''
+            if ($data.Meta.PSObject.Properties['MmoNo']) { $mmoNo = ConvertTo-PmMmoNumber -Text "$($data.Meta.MmoNo)" }
+            if (-not $mmoNo -and $data.Meta.PSObject.Properties['MachineDesc']) { $mmoNo = Get-PmMmoFromText -Text "$($data.Meta.MachineDesc)" }
+            if (-not $mmoNo -and (Test-Path -LiteralPath $htmlPath)) {
+                try { $mmoNo = Get-PmMmoFromText -Text ([System.IO.File]::ReadAllText($htmlPath)) } catch { }
+            }
+            if ($mmoNo -and "$($data.Meta.MmoNo)".Trim() -ne $mmoNo) {
+                $data.Meta | Add-Member -NotePropertyName 'MmoNo' -NotePropertyValue $mmoNo -Force
+                $mmoAdded = $true
+            }
 
             # Heal archives fetched before the HTML-entity fix: task Component /
             # InstructionText used to keep raw "&#47;" etc. from the eMARS XML API.
@@ -14026,21 +14129,24 @@ function Load-PmMachines {
             # HTML) once so every view of the checklist is corrected.
             $entitiesFixed = $false
             try { $entitiesFixed = Repair-PmChecklistHtmlEntities -Parsed $data } catch { Write-Log "Load-PmMachines: entity repair skipped for $($jsonFile.Name): $($_.Exception.Message)" }
-            if ($entitiesFixed) {
+
+            if ($entitiesFixed -or $mmoAdded) {
                 try {
                     Write-PmTextAtomic -Path $jsonFile.FullName -Content ($data | ConvertTo-Json -Depth 12) -Bom
-                    $htmlPath = $jsonFile.FullName -replace '\.json$', '.html'
                     if (Test-Path -LiteralPath $htmlPath) {
                         $htmlNow = ''
                         try { $htmlNow = [System.IO.File]::ReadAllText($htmlPath) } catch { }
                         # Only regenerate the canonical HTML written by the eMARS fetch;
-                        # raw eMARS popup HTML renders "&#47;" correctly in a browser.
+                        # raw eMARS popup HTML renders entities correctly in a browser.
                         if ($htmlNow -match '^(\uFEFF)?\s*<html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body>') {
                             $newHtml = ConvertTo-EmarsChecklistHtml -Meta $data.Meta -Tasks $data.Tasks
                             [System.IO.File]::WriteAllText($htmlPath, $newHtml, (New-Object System.Text.UTF8Encoding($false)))
                         }
                     }
-                    Write-Log "Load-PmMachines: repaired HTML entities in $($jsonFile.Name) (archive JSON updated; canonical HTML regenerated when present)"
+                    $fixedBits = @()
+                    if ($entitiesFixed) { $fixedBits += 'HTML entities' }
+                    if ($mmoAdded) { $fixedBits += "MMO No $mmoNo" }
+                    Write-Log "Load-PmMachines: repaired $($fixedBits -join ' + ') in $($jsonFile.Name) (archive JSON updated; canonical HTML regenerated when present)"
                 } catch {
                     Write-Log "Load-PmMachines: could not rewrite $($jsonFile.Name) - $($_.Exception.Message) (normalized in memory only)"
                 }
@@ -14064,7 +14170,9 @@ function Load-PmMachines {
                 EstOpen       = $data.Meta.EstOpenHours
                 EstDueToday   = $data.Meta.EstDueTodayHours
                 TaskCount     = @($data.Tasks).Count
-                HtmlPath      = ($jsonFile.FullName -replace '\.json$', '.html')
+                MmoNo         = $mmoNo
+                MachineDesc   = "$($data.Meta.MachineDesc)"
+                HtmlPath      = $htmlPath
                 JsonPath      = $jsonFile.FullName
                 Parsed        = $data
             }
@@ -17534,6 +17642,7 @@ function Refresh-PmMachineTabs {
         Invoke-ResponsiveRefresh
         Apply-UiTheme
         Update-PmSelectedHoursTotal
+        Update-PmDefaultTasksButton
         return
     }
 
@@ -17546,6 +17655,7 @@ function Refresh-PmMachineTabs {
 
         $tab = New-Object System.Windows.Forms.TabPage
         $tab.Text = "$($m.MachineId)  ($($m.TaskCount))"
+        $tab.Tag = $m
         $tab.BackColor = [System.Drawing.Color]::FromArgb(245,247,250)
         $tab.Padding = New-Object System.Windows.Forms.Padding(12)
         $tab.AutoScroll = $true   # task list scrolls when the window is tiny
@@ -17553,11 +17663,12 @@ function Refresh-PmMachineTabs {
         # Top metadata
         $meta = New-Object System.Windows.Forms.Label
         $meta.Dock = 'Top'
-        $meta.Height = 120
+        $meta.Height = 138
         $meta.Font = New-Object System.Drawing.Font("Consolas", 9)
         $meta.ForeColor = [System.Drawing.Color]::FromArgb(44,62,80)
         $meta.Text = @(
             "Machine:        $($m.MachineId)"
+            "MMO No:         $(if ("$($m.MmoNo)".Trim()) { "$($m.MmoNo)" } else { '(not in checklist)' })"
             "Checklist No:   $($m.ChecklistNo)"
             "Checklist Date: $($m.ChecklistDate)"
             "Generated On:   $($m.GeneratedOn)"
@@ -17707,6 +17818,7 @@ function Refresh-PmMachineTabs {
     Invoke-ResponsiveRefresh
     Apply-UiTheme
     Update-PmSelectedHoursTotal
+    Update-PmDefaultTasksButton
 }
 
 function Setup-PmChecklistSubTab {
@@ -17842,6 +17954,33 @@ function Setup-PmChecklistSubTab {
     $sendPmBtn.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
     $toolbar.Controls.Add($sendPmBtn)
 
+    # Set default tasks for the selected machine's MMO number: the paper
+    # template pre-checks these when the task is present and due that day.
+    $setDefaultsBtn = New-Button "Set default tasks" {
+        $m = Get-PmSelectedMachine
+        if ($null -eq $m) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "No PM checklist is loaded for the selected date.`r`n`r`nFetch or import a checklist first, then select its machine tab.",
+                "Set default tasks", "OK", "Information")
+            return
+        }
+        try {
+            # Old archives may not carry the MMO No yet: resolve it from eMARS
+            # (when reachable) so the button/dialog use the real MMO number.
+            $resolvedMmo = Resolve-PmMachineMmoNo -Machine $m
+            if ($resolvedMmo) { Update-PmDefaultTasksButton }
+            $savedEntry = Show-PmDefaultTasksDialog -Machine $m
+            if ($null -ne $savedEntry) { Update-PmDefaultTasksButton }
+        } catch {
+            Write-Log "Set default tasks failed: $($_.Exception.Message)"
+            [System.Windows.Forms.MessageBox]::Show("Set default tasks failed:`r`n$($_.Exception.Message)", "Error", "OK", "Error")
+        }
+    } -Style 'Secondary' -Width 270 -Height 32 -TextAlign MiddleCenter
+    $setDefaultsBtn.Tag = 'pm-defaults'
+    $setDefaultsBtn.Margin = New-Object System.Windows.Forms.Padding(0,0,6,0)
+    $script:pmDefaultTasksBtn = $setDefaultsBtn
+    $toolbar.Controls.Add($setDefaultsBtn)
+
     # Date picker
     $lblDate = New-Object System.Windows.Forms.Label
     $lblDate.Text = "Date:"
@@ -17888,6 +18027,7 @@ function Setup-PmChecklistSubTab {
     $script:pmMachineTabs.Dock = 'Fill'
     $script:pmMachineTabs.Multiline = $true   # wrap machine-tab headers when tiny
     $script:pmMachineTabs.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $script:pmMachineTabs.Add_SelectedIndexChanged({ Update-PmDefaultTasksButton })
     $root.Controls.Add($script:pmMachineTabs)
     $script:pmMachineTabs.BringToFront()
 
@@ -23492,16 +23632,449 @@ function Get-PaperTemplateSiteDisplay {
     return ''
 }
 
+function Get-PmDefaultTasksFilePath {
+    # Where "Set default tasks for <MMO No>" selections live.  One JSON file
+    # keyed by MMO number (so different people/routes on the same machine keep
+    # separate defaults); override with WorkTracking.PmDefaultTasksFile.
+    $cfg = $null
+    if ($script:config) { $cfg = $script:config } elseif ($global:PMConfig) { $cfg = $global:PMConfig }
+    if (-not $cfg) { return (Join-Path (Get-Location).Path 'Work Tracking\PM Default Tasks.json') }
+    $rel = ''
+    if ($cfg.WorkTracking -and $cfg.WorkTracking.PSObject.Properties['PmDefaultTasksFile']) { $rel = "$($cfg.WorkTracking.PmDefaultTasksFile)".Trim() }
+    $root = ''
+    if ($cfg.PSObject.Properties['RootDirectory']) { $root = "$($cfg.RootDirectory)".Trim() }
+    if ($rel) {
+        if ([System.IO.Path]::IsPathRooted($rel)) { return $rel }
+        if ($root) { return (Join-Path $root $rel) }
+        return $rel
+    }
+    if ($root) { return (Join-Path $root 'Work Tracking\PM Default Tasks.json') }
+    return (Join-Path (Get-Location).Path 'Work Tracking\PM Default Tasks.json')
+}
+
+function Read-PmDefaultTasksStore {
+    $empty = [pscustomobject]@{ Version = 1; UpdatedAt = ''; Mmos = [pscustomobject]@{} }
+    $path = Get-PmDefaultTasksFilePath
+    if (-not (Test-Path -LiteralPath $path)) { return $empty }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $empty }
+        $store = $raw | ConvertFrom-Json
+        if ($null -eq $store) { return $empty }
+        if (-not $store.PSObject.Properties['Mmos'] -or $null -eq $store.Mmos) {
+            $store | Add-Member -NotePropertyName 'Mmos' -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        if (-not $store.PSObject.Properties['Version']) {
+            $store | Add-Member -NotePropertyName 'Version' -NotePropertyValue 1 -Force
+        }
+        return $store
+    } catch {
+        Write-Log "PM default tasks: could not read '$path' - $($_.Exception.Message)"
+        return $empty
+    }
+}
+
+function Resolve-PmMachineMmoNo {
+    # MMO No for a machine: already on the archive, else ask eMARS for the
+    # machine description (and the open-checklist row) and remember it.
+    # Existing API-fetched archives predate MMO capture, so this is what lets
+    # the "Set default tasks for <MMO No>" button resolve the real MMO on the
+    # first click (offline it just falls back to the machine name).
+    param($Machine)
+    if ($null -eq $Machine) { return '' }
+    $mmo = ''
+    if ($Machine.PSObject.Properties['MmoNo']) { $mmo = ConvertTo-PmMmoNumber -Text "$($Machine.MmoNo)" }
+    if ($mmo) { return $mmo }
+    $meta = $null
+    if ($Machine.Parsed -and $Machine.Parsed.Meta) { $meta = $Machine.Parsed.Meta }
+    if ($meta -and $meta.PSObject.Properties['MmoNo']) { $mmo = ConvertTo-PmMmoNumber -Text "$($meta.MmoNo)" }
+    if (-not $mmo -and $meta -and $meta.PSObject.Properties['MachineDesc']) { $mmo = Get-PmMmoFromText -Text "$($meta.MachineDesc)" }
+    if ($mmo) { return $mmo }
+
+    $site = ''
+    $cfg = if ($script:config) { $script:config } elseif ($global:PMConfig) { $global:PMConfig }
+    if ($cfg -and $cfg.WorkTracking) { $site = "$($cfg.WorkTracking.EmarsSite)".Trim() }
+    if (-not $site) { return '' }
+    $ptr = ''; $acr = ''; $cls = ''
+    if ($meta) {
+        if ($meta.PSObject.Properties['IdNumber']) { $ptr = "$($meta.IdNumber)".Trim() }
+        if ($meta.PSObject.Properties['ClassCode']) { $cls = "$($meta.ClassCode)".Trim() }
+    }
+    if (-not $acr -and $Machine.PSObject.Properties['Acronym']) { $acr = "$($Machine.Acronym)".Trim() }
+    if (-not $ptr -or -not $acr) { return '' }
+
+    $desc = ''
+    try {
+        $desc = Get-EmarsMachineDesc -MachinePtr $ptr -Acronym $acr -ClassCode $cls
+        $mmo = Get-PmMmoFromText -Text $desc
+    } catch { Write-Log "PM defaults: getMachineDesc failed for $($Machine.MachineId): $($_.Exception.Message)" }
+    if (-not $mmo) {
+        try {
+            $open = Get-EmarsOpenChecklist -MachinePtr $ptr -Acronym $acr -ClassCode $cls
+            if ($open -and $open.PSObject.Properties['MmoNo']) { $mmo = ConvertTo-PmMmoNumber -Text "$($open.MmoNo)" }
+        } catch { }
+    }
+    if (-not $mmo) { return '' }
+
+    if ($Machine.PSObject.Properties['MmoNo']) { $Machine.MmoNo = $mmo } else { $Machine | Add-Member -NotePropertyName 'MmoNo' -NotePropertyValue $mmo -Force }
+    if ($meta) {
+        $meta | Add-Member -NotePropertyName 'MmoNo' -NotePropertyValue $mmo -Force
+        if ($desc -and -not ($meta.PSObject.Properties['MachineDesc'] -and "$($meta.MachineDesc)".Trim())) {
+            $meta | Add-Member -NotePropertyName 'MachineDesc' -NotePropertyValue $desc -Force
+        }
+        if ($Machine.JsonPath -and (Test-Path -LiteralPath $Machine.JsonPath)) {
+            try { Write-PmTextAtomic -Path $Machine.JsonPath -Content ($Machine.Parsed | ConvertTo-Json -Depth 12) -Bom }
+            catch { Write-Log "PM defaults: could not persist MMO No for $($Machine.MachineId): $($_.Exception.Message)" }
+        }
+    }
+    Write-Log "PM defaults: resolved MMO No $mmo for $($Machine.MachineId)"
+    return $mmo
+}
+function Get-PmDefaultTaskKeyForMachine {
+    # The key a machine's default tasks are stored under: its MMO No when the
+    # checklist has one (the normal case), else a stable machine fallback.
+    param($Machine)
+    $mmo = ''
+    if ($Machine -and $Machine.PSObject.Properties['MmoNo']) { $mmo = ConvertTo-PmMmoNumber -Text "$($Machine.MmoNo)" }
+    if (-not $mmo -and $Machine -and $Machine.Parsed -and $Machine.Parsed.Meta) {
+        if ($Machine.Parsed.Meta.PSObject.Properties['MmoNo']) { $mmo = ConvertTo-PmMmoNumber -Text "$($Machine.Parsed.Meta.MmoNo)" }
+        if (-not $mmo -and $Machine.Parsed.Meta.PSObject.Properties['MachineDesc']) { $mmo = Get-PmMmoFromText -Text "$($Machine.Parsed.Meta.MachineDesc)" }
+    }
+    if ($mmo) { return @{ Key = $mmo.ToUpperInvariant(); Label = $mmo; MmoNo = $mmo } }
+    $label = ''
+    if ($Machine -and $Machine.PSObject.Properties['MachineId']) { $label = "$($Machine.MachineId)".Trim() }
+    if (-not $label -and $Machine -and $Machine.PSObject.Properties['ChecklistNo']) { $label = "Checklist $($Machine.ChecklistNo)".Trim() }
+    if (-not $label) { $label = 'PM' }
+    return @{ Key = "MACHINE:$($label.ToUpperInvariant())"; Label = $label; MmoNo = '' }
+}
+
+function Get-PmDefaultTasksForMmo {
+    param([string]$Key)
+    if ([string]::IsNullOrWhiteSpace($Key)) { return $null }
+    $store = Read-PmDefaultTasksStore
+    $k = $Key.Trim().ToUpperInvariant()
+    foreach ($prop in @($store.Mmos.PSObject.Properties)) {
+        if ("$($prop.Name)".Trim().ToUpperInvariant() -eq $k) { return $prop.Value }
+    }
+    return $null
+}
+
+function ConvertTo-PmTaskMatchKey {
+    # Task identity for default-task matching: decoded, whitespace-collapsed,
+    # case-insensitive component text ("when x task is present").
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $t = ConvertFrom-PmEntityText -Text "$Text"
+    $t = ($t -replace '\s+', ' ').Trim()
+    return $t.ToUpperInvariant()
+}
+
+function ConvertTo-PmTaskDueDate {
+    # Parses a task DueDate ("10/15/2026", "2026-10-15", ...) to a date, or $null.
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $t = "$Text".Trim()
+    $d = [DateTime]::MinValue
+    if ([DateTime]::TryParse($t, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$d)) { return $d.Date }
+    foreach ($fmt in @('M/d/yyyy', 'MM/dd/yyyy', 'M/d/yy', 'dd-MMM-yy', 'dd-MMM-yyyy', 'yyyy-MM-dd')) {
+        if ([DateTime]::TryParseExact($t, $fmt, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$d)) { return $d.Date }
+    }
+    return $null
+}
+
+function Save-PmDefaultTasksForMmo {
+    # Upserts one MMO's default task list.  Passing no tasks clears the defaults
+    # (the user can save with nothing checked to remove them).
+    param(
+        [string]$Key,
+        [string]$Label,
+        [string]$MmoNo = '',
+        [string]$MachineId = '',
+        [string]$ChecklistNo = '',
+        [object[]]$Tasks = @()
+    )
+    if ([string]::IsNullOrWhiteSpace($Key)) { throw 'Save-PmDefaultTasksForMmo: key is required' }
+    $store = Read-PmDefaultTasksStore
+    $k = $Key.Trim().ToUpperInvariant()
+    $clean = @()
+    foreach ($t in @($Tasks)) {
+        if ($null -eq $t) { continue }
+        $comp = "$($t.Component)".Trim()
+        $item = "$($t.ItemNo)".Trim()
+        if (-not $comp -and -not $item) { continue }
+        $clean += [pscustomobject]@{
+            Component    = $comp
+            ComponentKey = (ConvertTo-PmTaskMatchKey -Text $comp)
+            ItemNo       = $item
+            EstTimeMin   = $(if ($t.PSObject.Properties['EstTimeMin']) { [int]$t.EstTimeMin } else { 0 })
+        }
+    }
+    $entry = [pscustomobject]@{
+        Key         = $k
+        Label       = "$Label".Trim()
+        MmoNo       = "$MmoNo".Trim()
+        MachineId   = "$MachineId".Trim()
+        ChecklistNo = "$ChecklistNo".Trim()
+        UpdatedAt   = (Get-Date).ToString('o')
+        Tasks       = @($clean)
+    }
+    $existingName = $null
+    foreach ($prop in @($store.Mmos.PSObject.Properties)) {
+        if ("$($prop.Name)".Trim().ToUpperInvariant() -eq $k) { $existingName = $prop.Name; break }
+    }
+    if ($null -ne $existingName) {
+        $store.Mmos | Add-Member -NotePropertyName $existingName -NotePropertyValue $entry -Force
+    } else {
+        $store.Mmos | Add-Member -NotePropertyName $k -NotePropertyValue $entry -Force
+    }
+    $store.UpdatedAt = (Get-Date).ToString('o')
+    $path = Get-PmDefaultTasksFilePath
+    $dir = Split-Path -Path $path -Parent
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Write-PmTextAtomic -Path $path -Content ($store | ConvertTo-Json -Depth 10) -Bom
+    Write-Log "PM default tasks: saved $($clean.Count) task(s) for '$Label' (key=$k) -> $path"
+    return $entry
+}
+
+function Get-PmSelectedMachine {
+    # The machine whose tab is selected in the PM Checklist panel (or $null).
+    if (-not $script:pmMachineTabs) { return $null }
+    $tab = $script:pmMachineTabs.SelectedTab
+    if ($tab -and $tab.Tag) { return $tab.Tag }
+    return $null
+}
+
+function Update-PmDefaultTasksButton {
+    # Keeps the PM panel button labelled "Set default tasks for <MMO Number>"
+    # for whichever machine tab is selected.
+    if (-not $script:pmDefaultTasksBtn) { return }
+    $m = Get-PmSelectedMachine
+    if ($null -eq $m) {
+        $script:pmDefaultTasksBtn.Text = 'Set default tasks'
+        $script:pmDefaultTasksBtn.Enabled = $false
+        return
+    }
+    $k = Get-PmDefaultTaskKeyForMachine -Machine $m
+    $script:pmDefaultTasksBtn.Text = "Set default tasks for $($k.Label)"
+    $script:pmDefaultTasksBtn.Enabled = $true
+}
+
+function Show-PmDefaultTasksDialog {
+    # "Set default tasks for <MMO No>": pick the tasks this user normally does
+    # for that MMO number.  The paper template checks them automatically when
+    # present in the checklist AND due on the day being prepared (unless tasks
+    # were ticked on the PM Checklist tab, which always win).
+    param($Machine)
+
+    if ($null -eq $Machine) { return $null }
+    # Resolve the MMO No first when an old archive doesn't carry one yet, so the
+    # dialog title and saved defaults are keyed by the real MMO number.
+    try { [void](Resolve-PmMachineMmoNo -Machine $Machine) } catch { }
+    $keyInfo = Get-PmDefaultTaskKeyForMachine -Machine $Machine
+    $tasks = @()
+    if ($Machine.Parsed -and $Machine.Parsed.Tasks) { $tasks = @($Machine.Parsed.Tasks) }
+    if ($tasks.Count -eq 0) {
+        if (-not $global:PM_HEADLESS) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "This checklist has no task rows yet.`r`n`r`nFetch or import the eMARS checklist first, then set default tasks.",
+                "Set default tasks for $($keyInfo.Label)", "OK", "Information")
+        }
+        return $null
+    }
+
+    $saved = $null
+    try { $saved = Get-PmDefaultTasksForMmo -Key $keyInfo.Key } catch { }
+    # Match saved defaults by item number + task name (same-MMO checklists keep
+    # both stable; component names repeat across items like "FEEDER AND READER").
+    $savedItems = @{}
+    if ($saved -and $saved.PSObject.Properties['Tasks']) {
+        foreach ($dt in @($saved.Tasks)) {
+            $itemKey = ''
+            if ($dt.PSObject.Properties['ItemNo']) { $itemKey = "$($dt.ItemNo)".Trim() }
+            if (-not $itemKey) { continue }
+            $ck = ''
+            if ($dt.PSObject.Properties['ComponentKey'] -and "$($dt.ComponentKey)".Trim()) { $ck = "$($dt.ComponentKey)".Trim().ToUpperInvariant() }
+            elseif ($dt.PSObject.Properties['Component']) { $ck = ConvertTo-PmTaskMatchKey -Text "$($dt.Component)" }
+            $savedItems[$itemKey] = $ck
+        }
+    }
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "Set default tasks for $($keyInfo.Label)"
+    $form.ClientSize = New-Object System.Drawing.Size(804, 560)
+    $form.StartPosition = 'CenterParent'
+    $form.MinimumSize = New-Object System.Drawing.Size(700, 460)
+    $form.BackColor = [System.Drawing.Color]::White
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $form.TopMost = $true
+    $form.ShowInTaskbar = $false
+
+    $lblTitle = New-Object System.Windows.Forms.Label
+    $lblTitle.Text = "Set default tasks for $($keyInfo.Label)"
+    $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(44, 62, 80)
+    $lblTitle.Location = New-Object System.Drawing.Point(12, 10)
+    $lblTitle.AutoSize = $true
+    $form.Controls.Add($lblTitle)
+
+    $kind = if ($keyInfo.MmoNo) { 'MMO' } else { 'PM' }
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = "Check the tasks you normally do for this $kind. They are pre-checked on the paper template when present in the checklist and due that day - unless you have ticked specific tasks on the PM Checklist tab. Save with nothing checked to clear them."
+    $lblHint.Location = New-Object System.Drawing.Point(12, 38)
+    $lblHint.Size = New-Object System.Drawing.Size(780, 34)
+    $lblHint.Anchor = 'Top,Left,Right'
+    $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(90, 100, 115)
+    $form.Controls.Add($lblHint)
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point(12, 78)
+    $lv.Size = New-Object System.Drawing.Size(780, 420)
+    $lv.Anchor = 'Top,Left,Right,Bottom'
+    $lv.View = 'Details'
+    $lv.CheckBoxes = $true
+    $lv.FullRowSelect = $true
+    $lv.GridLines = $true
+    $lv.HideSelection = $false
+    $lv.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $lv.Columns.Add("Item", 65)                 | Out-Null
+    $lv.Columns.Add("Task / Component", 420)    | Out-Null
+    $lv.Columns.Add("Power", 75)                | Out-Null
+    $lv.Columns.Add("Due", 85)                  | Out-Null
+    $lv.Columns.Add("Est", 80)                  | Out-Null
+    $preChecked = 0
+    foreach ($t in $tasks) {
+        $it = New-Object System.Windows.Forms.ListViewItem("$($t.ItemNo)")
+        $it.SubItems.Add("$($t.Component)") | Out-Null
+        $it.SubItems.Add("$($t.PowerState)") | Out-Null
+        $it.SubItems.Add("$($t.DueDate)") | Out-Null
+        $it.SubItems.Add((Format-PaperEstimateMinutes ([int]$t.EstTimeMin))) | Out-Null
+        $it.Tag = $t
+        $isDefault = $false
+        $itemKey = "$($t.ItemNo)".Trim()
+        if ($itemKey -and $savedItems.ContainsKey($itemKey)) {
+            $savedCk = $savedItems[$itemKey]
+            if (-not $savedCk) { $isDefault = $true }
+            else {
+                $ck = ConvertTo-PmTaskMatchKey -Text "$($t.Component)"
+                if ($ck -eq $savedCk) { $isDefault = $true }
+            }
+        }
+        [void]$lv.Items.Add($it)
+        $it.Checked = $isDefault
+        if ($isDefault) { $preChecked++ }
+    }
+    $form.Controls.Add($lv)
+
+    $lblSummary = New-Object System.Windows.Forms.Label
+    $lblSummary.Text = "$preChecked of $($tasks.Count) task(s) checked"
+    $lblSummary.Location = New-Object System.Drawing.Point(12, 512)
+    $lblSummary.AutoSize = $true
+    $lblSummary.Anchor = 'Bottom,Left'
+    $lblSummary.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $lblSummary.ForeColor = [System.Drawing.Color]::FromArgb(44, 62, 80)
+    $form.Controls.Add($lblSummary)
+
+    $updateSummary = {
+        $n = 0
+        foreach ($it in $lv.Items) { if ($it.Checked) { $n++ } }
+        $lblSummary.Text = "$n of $($lv.Items.Count) task(s) checked"
+    }.GetNewClosure()
+
+    $lv.Add_ItemChecked({
+        $n = 0
+        foreach ($it in $lv.Items) { if ($it.Checked) { $n++ } }
+        $lblSummary.Text = "$n of $($lv.Items.Count) task(s) checked"
+    }.GetNewClosure())
+
+    $btnAll = New-Button "Check All" ({
+        foreach ($it in $lv.Items) { $it.Checked = $true }
+        & $updateSummary
+    }.GetNewClosure()) -Style 'Ghost' -Width 92 -Height 32 -TextAlign MiddleCenter
+    $btnAll.Location = New-Object System.Drawing.Point(366, 504)
+    $btnAll.Anchor = 'Bottom,Right'
+    $btnAll.Tag = 'all'
+    $form.Controls.Add($btnAll)
+
+    $btnClear = New-Button "Clear All" ({
+        foreach ($it in $lv.Items) { $it.Checked = $false }
+        & $updateSummary
+    }.GetNewClosure()) -Style 'Ghost' -Width 92 -Height 32 -TextAlign MiddleCenter
+    $btnClear.Location = New-Object System.Drawing.Point(464, 504)
+    $btnClear.Anchor = 'Bottom,Right'
+    $btnClear.Tag = 'none'
+    $form.Controls.Add($btnClear)
+
+    $btnCancel = New-Button "Cancel" ({
+        $form.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $form.Close()
+    }.GetNewClosure()) -Style 'Secondary' -Width 82 -Height 32 -TextAlign MiddleCenter
+    $btnCancel.Location = New-Object System.Drawing.Point(562, 504)
+    $btnCancel.Anchor = 'Bottom,Right'
+    $btnCancel.Tag = 'cancel'
+    $form.Controls.Add($btnCancel)
+
+    $btnSave = New-Button "Save Defaults" ({
+        $picked = @()
+        foreach ($it in $lv.Items) {
+            if (-not $it.Checked) { continue }
+            $t = $it.Tag
+            if (-not $t) { continue }
+            $picked += [pscustomobject]@{
+                Component  = "$($t.Component)"
+                ItemNo     = "$($t.ItemNo)"
+                EstTimeMin = $(if ($t.PSObject.Properties['EstTimeMin']) { [int]$t.EstTimeMin } else { 0 })
+            }
+        }
+        try {
+            $entry = Save-PmDefaultTasksForMmo -Key $keyInfo.Key -Label $keyInfo.Label -MmoNo $keyInfo.MmoNo -MachineId "$($Machine.MachineId)" -ChecklistNo "$($Machine.ChecklistNo)" -Tasks $picked
+            $form.Tag = $entry
+            if (-not $global:PM_HEADLESS) {
+                if ($picked.Count -eq 0) {
+                    $msg = "Cleared default tasks for $($keyInfo.Label)."
+                } else {
+                    $msg = "Saved $($picked.Count) default task(s) for $($keyInfo.Label).`r`n`r`nThey are checked on the paper template when present in the checklist and due that day."
+                }
+                [System.Windows.Forms.MessageBox]::Show($msg, "Default Tasks Saved", "OK", "Information")
+            }
+            $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $form.Close()
+        } catch {
+            Write-Log "Set default tasks: save failed - $($_.Exception.Message)"
+            if (-not $global:PM_HEADLESS) {
+                [System.Windows.Forms.MessageBox]::Show("Could not save default tasks:`r`n$($_.Exception.Message)", "Error", "OK", "Error")
+            }
+        }
+    }.GetNewClosure()) -Style 'Success' -Width 124 -Height 32 -TextAlign MiddleCenter
+    $btnSave.Location = New-Object System.Drawing.Point(652, 504)
+    $btnSave.Anchor = 'Bottom,Right'
+    $btnSave.Tag = 'save'
+    $form.Controls.Add($btnSave)
+
+    $form.AcceptButton = $btnSave
+    $form.CancelButton = $btnCancel
+
+    if ($global:PM_HEADLESS) { return $form }
+    [void]$form.ShowDialog()
+    $result = $form.Tag
+    try { $form.Dispose() } catch { }
+    return $result
+}
+
 function Get-PaperTemplateDefaultTaskSelection {
-    # Default task selection = exactly the tasks the user ticked on the PM
-    # Checklist tab for this checklist (saved in its .session.json sidecar).
-    # If they have not ticked any (or there is no session file), NOTHING is
-    # checked - they can pick tasks on the template creation screen.
-    param($Machine, [object[]]$Tasks)
+    # Default task selection for a PM in the paper template:
+    #   1) Tasks ticked on the PM Checklist tab (.session.json) always win.
+    #   2) Otherwise the MMO's saved default tasks ("Set default tasks for
+    #      <MMO No>" in the PM panel) apply to tasks with the same item number
+    #      + task name that are present in this checklist AND due on the day
+    #      being prepared.
+    #   3) Otherwise nothing is checked.
+    param($Machine, [object[]]$Tasks, [DateTime]$Date = [DateTime]::MinValue)
 
     $sel = New-Object System.Collections.ArrayList
     $tasks = @($Tasks)
     if ($tasks.Count -eq 0 -or -not $Machine) { return ,$sel.ToArray() }
+
+    # 1) explicit PM-tab ticks
     try {
         $sess = Get-PmSession -Machine $Machine
         if ($sess -and $sess.Selections) {
@@ -23509,8 +24082,43 @@ function Get-PaperTemplateDefaultTaskSelection {
                 $e = $sess.Selections["$($t.ItemNo)"]
                 if ($e -and $e.Selected) { [void]$sel.Add("$($t.ItemNo)") }
             }
+            if ($sel.Count -gt 0) { return ,$sel.ToArray() }
         }
     } catch { }
+
+    # 2) per-MMO default tasks: present in the checklist and due on the same day
+    try {
+        $keyInfo = Get-PmDefaultTaskKeyForMachine -Machine $Machine
+        $def = Get-PmDefaultTasksForMmo -Key $keyInfo.Key
+        if ($def -and $def.PSObject.Properties['Tasks'] -and @($def.Tasks).Count -gt 0) {
+            $savedItems = @{}
+            foreach ($dt in @($def.Tasks)) {
+                $itemKey = ''
+                if ($dt.PSObject.Properties['ItemNo']) { $itemKey = "$($dt.ItemNo)".Trim() }
+                if (-not $itemKey) { continue }
+                $ck = ''
+                if ($dt.PSObject.Properties['ComponentKey'] -and "$($dt.ComponentKey)".Trim()) { $ck = "$($dt.ComponentKey)".Trim().ToUpperInvariant() }
+                elseif ($dt.PSObject.Properties['Component']) { $ck = ConvertTo-PmTaskMatchKey -Text "$($dt.Component)" }
+                $savedItems[$itemKey] = $ck
+            }
+            foreach ($t in $tasks) {
+                $itemKey = "$($t.ItemNo)".Trim()
+                if (-not $itemKey -or -not $savedItems.ContainsKey($itemKey)) { continue }
+                $savedCk = $savedItems[$itemKey]
+                if ($savedCk) {
+                    $ck = ConvertTo-PmTaskMatchKey -Text "$($t.Component)"
+                    if ($ck -ne $savedCk) { continue }
+                }
+                if ($Date -ne [DateTime]::MinValue) {
+                    $due = ConvertTo-PmTaskDueDate -Text "$($t.DueDate)"
+                    if ($null -eq $due -or $due.Date -ne $Date.Date) { continue }
+                }
+                [void]$sel.Add("$($t.ItemNo)")
+            }
+        }
+    } catch {
+        Write-Log "Paper template: default-task lookup failed - $($_.Exception.Message)"
+    }
     return ,$sel.ToArray()
 }
 
@@ -23551,7 +24159,7 @@ function Get-PaperTemplateData {
         $tasks = @()
         if ($Machine -and $Machine.Parsed -and $Machine.Parsed.Tasks) { $tasks = @($Machine.Parsed.Tasks) }
         $defSel = @()
-        if ($tasks.Count -gt 0) { $defSel = Get-PaperTemplateDefaultTaskSelection -Machine $Machine -Tasks $tasks; if ($null -eq $defSel) { $defSel = @() } }
+        if ($tasks.Count -gt 0) { $defSel = Get-PaperTemplateDefaultTaskSelection -Machine $Machine -Tasks $tasks -Date $date; if ($null -eq $defSel) { $defSel = @() } }
         $hasStatus = (@($tasks | Where-Object { $_.PSObject.Properties['Status'] -and -not [string]::IsNullOrWhiteSpace("$($_.Status)") }).Count -gt 0)
         $est = 0.0
         if ($Machine -and $Machine.EstOpen) { $est = [double]$Machine.EstOpen }

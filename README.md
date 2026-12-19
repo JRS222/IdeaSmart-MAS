@@ -411,6 +411,7 @@ If no `Config.json` exists yet, the **Installation Setup** wizard opens automati
 │   │   └── YYYY-MM-DD.json
 │   ├── PM Checklists/
 │   │   └── <ACRONYM>_<MNO>_<CHECKNO>_<YYYY-MM-DD>.{html,json}
+│   ├── PM Default Tasks.json     per-MMO "Set default tasks" selections
 │   ├── Paper Templates/
 │   │   └── Paper-Template-<YYYY-MM-DD>-<HHMMSS>.html
 │   └── Reports/
@@ -509,6 +510,7 @@ Manages the PM checklists you pull from eDAC.
 - **+ Import PM Checklist** — paste the raw HTML of a checklist popup; it's parsed, archived as `<ACRONYM>_<MNO>_<CHECKNO>_<YYYY-MM-DD>.{html,json}`, and displayed.
 - **Scan Archive** — reparses any non-canonical HTML in the archive folder and collapses duplicates.
 - **Reload** — re-reads all JSONs from disk.
+- **Set default tasks for <MMO No>** — opens a picker for the selected machine tab's tasks and saves the tasks you normally do for that **MMO No** (e.g. `MMO-047-26`) in `Work Tracking/PM Default Tasks.json`. Defaults are keyed by MMO No, so several people/routes on the same machine keep separate sets. On the **paper template**, a default task is pre-checked only when it is present in that MMO's checklist (same item number + task name) **and due on the day being prepared** — and only when you have not ticked specific tasks on the PM Checklist tab (those ticks always win). Save with nothing checked to clear an MMO's defaults.
 - **Send Checklist** — pushes the selected date's completed tasks to the Historian as one event per machine.
 - **Date picker** / **Today** — filters the machine tabs.
 - **Open Archive Folder** — opens the archive directory.
@@ -523,7 +525,7 @@ Each machine is a tab. The task grid supports:
 
 Selections persist in a per-checklist `.session.json` sidecar.
 
-Tasks fetched from eMARS also record their eMARS status (`Status`: `pending` / `done`) in the archive JSON. **Create Paper Template** (Actions tab) uses it to preselect the pending tasks for the day's printed form.
+Each archive also records the checklist's **MMO No** (`MMO-047-26`) from the popup header / eMARS machine description (archived HTML is scanned on load for pasted checklists; older API-fetched archives that predate this are resolved from eMARS when you click **Set default tasks for <MMO No>** — offline, the button falls back to the machine name). Tasks fetched from eMARS also record their eMARS status (`Status`: `pending` / `done`) in the archive JSON; the paper template now defaults from your PM-tab ticks or the MMO's saved default tasks, not from eMARS pending status.
 
 Task **components and instruction text** fetched from eMARS now decode HTML entities (`VACUUM&#47;CLEAN` → `VACUUM/CLEAN`). The eMARS XML API double-escapes them, which is why older eMARS-fetched checklists (not ones pasted from the popup) showed `&#47;` and similar artifacts in component names. Existing archives are healed automatically the first time `Load-PmMachines` reads them (the JSON and our canonical HTML are rewritten; raw eMARS popup HTML is left alone because browsers decode entities themselves) — look for `Load-PmMachines: repaired HTML entities in <file>` in `UI.log`. Semicolons in eMARS instruction text (e.g. `Generate; print; or view…`) are how eMARS stores the text — the raw popup HTML has them too — so they are not a parsing artifact.
 
@@ -609,7 +611,7 @@ Reports can be copied to the clipboard or saved under `Work Tracking/Reports/`.
 
 The dialog:
 - **Date** — defaults to the PM Checklist sub-tab's date (then the worksheet date, then today). Changing it reloads the PMs and work orders for that day.
-- **PM / task list** — one checked row per PM, with its checklist tasks indented underneath. **Tasks you ticked on the PM Checklist tab start checked** (from the checklist's `.session.json`); if you haven't ticked any, none are checked — pick the ones you intend to do here. Check or uncheck PMs (a parent toggles all its tasks; checking a task while its PM is unchecked re-checks that PM without changing the other tasks). **Check All Tasks** / **Clear All Tasks** toggle the whole list.
+- **PM / task list** — one checked row per PM, with its checklist tasks indented underneath. **Tasks you ticked on the PM Checklist tab start checked** (from the checklist's `.session.json`). If you haven't ticked any, the **MMO's saved default tasks** (set with **Set default tasks for <MMO No>** in the PM panel) that are present in the checklist and due that day start checked; if there are none, nothing is checked — pick the ones you intend to do here. Check or uncheck PMs (a parent toggles all its tasks; checking a task while its PM is unchecked re-checks that PM without changing the other tasks). **Check All Tasks** / **Clear All Tasks** toggle the whole list.
 - **Include PM task steps (instructions)** — ticked by default; prints each selected task's instruction text under the task. Uncheck for a compact check-off list.
 - **Breaks to show** — default = the number of entries in your configured break schedule (**7** with the default Work Budget: Startup, Paid Break 1, Lunch, Wash-up (lunch), Paid Break 2, Wash-up (end), Paperwork; falls back to 4 when none are configured), 0-20. The first rows print the configured break names plus their default minutes; extra rows are blank.
 - **Reactive call rows** / **New work-order rows** — default **7** each (0-20).
