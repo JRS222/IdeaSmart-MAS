@@ -23408,39 +23408,109 @@ function Find-PaperTemplatePmMachine {
     return $sorted[0]
 }
 
+function ConvertTo-PaperCleanCode {
+    # eDAC worksheet cells for Route / Frequency / Priority often arrive with a
+    # trailing backtick ("D`", "W`", "`") - a long-standing eDAC parse artifact.
+    # Strip trailing backticks / stray quotes so the codes print cleanly.
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $t = "$Text".Trim()
+    if (-not $t) { return '' }
+    $t = $t -replace "[``'`"]+$", ''
+    return $t.Trim()
+}
+
+function Format-PaperEstimateMinutes {
+    # 10 -> "10 min"; 70 -> "1 h 10 min"; blank when 0.
+    param([int]$Minutes)
+    if ($Minutes -le 0) { return '' }
+    if ($Minutes -lt 60) { return "$Minutes min" }
+    $h = [int][Math]::Floor($Minutes / 60)
+    $m = $Minutes % 60
+    return "$h h $m min"
+}
+
+function Format-PaperEstimateHours {
+    # Decimal hours -> decimal hours PLUS the hour/minute conversion:
+    #   6.4   -> "6.4 h (6 h 24 min)"
+    #   0.5   -> "30 min"        (under an hour: minutes only)
+    #   13.65 -> "13.65 h (13 h 39 min)"
+    #   <=0   -> ""
+    param([double]$Hours)
+    if ($Hours -le 0) { return '' }
+    $totalMin = [int][Math]::Round($Hours * 60)
+    if ($totalMin -le 0) { return '' }
+    if ($totalMin -lt 60) { return "$totalMin min" }
+    $h = [int][Math]::Floor($totalMin / 60)
+    $m = $totalMin % 60
+    $dec = ([Math]::Round($Hours, 2)).ToString('0.##', [System.Globalization.CultureInfo]::InvariantCulture)
+    return "$dec h ($h h $m min)"
+}
+
+function Get-PaperTemplateSiteDisplay {
+    # Site line: resolve the saved eMARS site/subsite ID against the parsed site
+    # list (Dropdown CSVs\Sites.csv), e.g. site 345 -> "PITTSBURGH PDC, PA,
+    # 15290-9710".  Falls back to the archive's SiteName, then the raw IDs.
+    param($Cfg, [string]$FallbackSite = '')
+
+    $siteId = ''; $subsite = ''
+    if ($Cfg -and $Cfg.WorkTracking) {
+        $siteId  = "$($Cfg.WorkTracking.EmarsSite)".Trim()
+        $subsite = "$($Cfg.WorkTracking.EmarsSubsite)".Trim()
+    }
+    if ($siteId) {
+        try {
+            $sites = Get-PmSitesCsv
+            $idCol = if ("$($sites.SiteIdColumn)") { "$($sites.SiteIdColumn)" } else { 'Site ID' }
+            $nameCol = if ("$($sites.FullNameColumn)") { "$($sites.FullNameColumn)" } else { 'Full Name' }
+            $normId = {
+                param($v)
+                $t = "$v".Trim()
+                $n = 0
+                if ([int]::TryParse($t, [ref]$n)) { return "$n" }
+                return $t.ToUpper()
+            }
+            $wanted = & $normId $siteId
+            foreach ($sr in @($sites.Rows)) {
+                if ($null -eq $sr) { continue }
+                if ((& $normId $sr.$idCol) -eq $wanted) {
+                    $full = "$($sr.$nameCol)".Trim()
+                    if ($full) { return $full }
+                }
+            }
+        } catch { Write-Log "Paper template: site lookup failed - $($_.Exception.Message)" }
+    }
+    if ("$FallbackSite".Trim()) { return "$FallbackSite".Trim() }
+    if ($Cfg -and $Cfg.PSObject.Properties['LocalPartsRoomSiteName'] -and "$($Cfg.LocalPartsRoomSiteName)".Trim()) {
+        return "$($Cfg.LocalPartsRoomSiteName)".Trim()
+    }
+    if ($siteId) {
+        $shown = "Site $siteId"
+        if ($subsite -and $subsite -ne '01') { $shown += " (subsite $subsite)" }
+        return $shown
+    }
+    return ''
+}
+
 function Get-PaperTemplateDefaultTaskSelection {
-    # Default task selection for a PM checklist result:
-    #   1) if the PM tab has saved task selections for this checklist -> use them
-    #   2) else if eMARS stored task statuses -> select the pending tasks
-    #   3) else -> select every task
+    # Default task selection = exactly the tasks the user ticked on the PM
+    # Checklist tab for this checklist (saved in its .session.json sidecar).
+    # If they have not ticked any (or there is no session file), NOTHING is
+    # checked - they can pick tasks on the template creation screen.
     param($Machine, [object[]]$Tasks)
 
     $sel = New-Object System.Collections.ArrayList
     $tasks = @($Tasks)
-    if ($tasks.Count -eq 0) { return ,$sel.ToArray() }
-
-    if ($Machine) {
-        try {
-            $sess = Get-PmSession -Machine $Machine
-            if ($sess -and $sess.Selections -and $sess.Selections.Count -gt 0) {
-                foreach ($t in $tasks) {
-                    $e = $sess.Selections["$($t.ItemNo)"]
-                    if ($e -and $e.Selected) { [void]$sel.Add("$($t.ItemNo)") }
-                }
-                return ,$sel.ToArray()
+    if ($tasks.Count -eq 0 -or -not $Machine) { return ,$sel.ToArray() }
+    try {
+        $sess = Get-PmSession -Machine $Machine
+        if ($sess -and $sess.Selections) {
+            foreach ($t in $tasks) {
+                $e = $sess.Selections["$($t.ItemNo)"]
+                if ($e -and $e.Selected) { [void]$sel.Add("$($t.ItemNo)") }
             }
-        } catch { }
-    }
-
-    $hasStatus = $false
-    foreach ($t in $tasks) {
-        if ($t.PSObject.Properties['Status'] -and -not [string]::IsNullOrWhiteSpace("$($t.Status)")) { $hasStatus = $true; break }
-    }
-    foreach ($t in $tasks) {
-        $st = ''
-        if ($t.PSObject.Properties['Status']) { $st = "$($t.Status)".Trim().ToLower() }
-        if ((-not $hasStatus) -or [string]::IsNullOrWhiteSpace($st) -or $st -eq 'pending') { [void]$sel.Add("$($t.ItemNo)") }
-    }
+        }
+    } catch { }
     return ,$sel.ToArray()
 }
 
@@ -23494,6 +23564,7 @@ function Get-PaperTemplateData {
             ChecklistNo     = $(if ($Machine -and "$($Machine.ChecklistNo)".Trim()) { "$($Machine.ChecklistNo)" } elseif ($Row) { "$($Row.ChecklistNo)" } else { '' })
             ChecklistDate   = $(if ($Machine) { "$($Machine.ChecklistDate)" } else { '' })
             RegNo           = $(if ($Row) { "$($Row.WorkOrderNo)" } else { '' })
+            Frequency       = $(if ($Row) { ConvertTo-PaperCleanCode "$($Row.Frequency)" } else { '' })
             WorksheetType   = "$WorksheetType"
             Tasks           = $tasks
             DefaultSelected = @($defSel)
@@ -23550,22 +23621,24 @@ function Get-PaperTemplateData {
             PmDescription = "$($row.PmDescription)"
             EstimatedHrs  = $est
             DueDate       = "$($row.DueDate)"
-            Priority      = "$($row.Priority)"
-            Route         = "$($row.Route)"
-            Frequency     = "$($row.Frequency)"
+            Priority      = ConvertTo-PaperCleanCode "$($row.Priority)"
+            Route         = ConvertTo-PaperCleanCode "$($row.Route)"
+            Frequency     = ConvertTo-PaperCleanCode "$($row.Frequency)"
             Row           = $row
         })
     }
 
-    # Site / technician for the header (archive Meta.SiteName / config).
-    $siteName = ''
+    # Technician from config; site resolved from the saved eMARS site/subsite ID
+    # against the parsed site list (falls back to the archive's SiteName).
+    $cfg = if ($script:config) { $script:config } else { $config }
+    $archiveSite = ''
     foreach ($p in $pmEntries) {
         if ($p.Machine -and $p.Machine.Parsed -and $p.Machine.Parsed.Meta) {
             $sn = "$($p.Machine.Parsed.Meta.SiteName)".Trim()
-            if ($sn) { $siteName = $sn; break }
+            if ($sn) { $archiveSite = $sn; break }
         }
     }
-    $cfg = if ($script:config) { $script:config } else { $config }
+    $siteName = Get-PaperTemplateSiteDisplay -Cfg $cfg -FallbackSite $archiveSite
     $tech = ''
     if ($cfg -and $cfg.WorkTracking) { $tech = "$($cfg.WorkTracking.TechnicianName)".Trim() }
 
@@ -23578,7 +23651,6 @@ function Get-PaperTemplateData {
     if ($pmEntries.Count -eq 0) { $warnings += 'No PM checklists for this date.' }
     if ($wos.Count -eq 0) { $warnings += 'No worksheet work orders for this date.' }
     $pmNoResult = @($pmEntries | Where-Object { -not $_.HasEmarsResult }).Count
-    if ($pmNoResult -gt 0) { $warnings += "$pmNoResult PM(s) have no eMARS checklist result (listed with blank task rows)." }
 
     return [pscustomobject]@{
         Date            = $date
@@ -23660,15 +23732,10 @@ td.num, th.num { text-align: center; white-space: nowrap; }
 .pm { margin: 8px 0 10px; page-break-inside: auto; }
 .pm-head { font-size: 10pt; margin: 0 0 3px; page-break-after: avoid; }
 .pm-head .box { font-size: 12pt; }
-.pm-head .tag { font-size: 7.5pt; padding: 0 4px; border: 1px solid #888; border-radius: 2px; }
-.pm-head .tag.ok { background: #e8f5e9; border-color: #6aa84f; }
-.pm-head .tag.no { background: #fdecea; border-color: #c0392b; }
 .pm-meta { color: #444; font-size: 8.5pt; }
-.pm-note { font-size: 8.5pt; color: #555; margin: 2px 0 3px; font-style: italic; }
 tr.pgroup td { background: #f7f7f7; font-weight: 600; font-size: 8.5pt; }
 tr.steps-row td { border-top: none; padding-top: 0; }
 .steps { font-size: 8.3pt; line-height: 1.25; color: #222; margin: 2px 0 3px 4px; }
-.pm-foot { font-size: 8.5pt; color: #333; margin: 1px 0 2px; }
 .sub { color: #555; font-size: 8pt; margin-top: 1px; }
 table.fill-table td { height: 0.5in; }
 table.breaks td { height: 0.46in; }
@@ -23710,8 +23777,6 @@ table.breaks td { height: 0.46in; }
     [void]$sb.AppendLine("<tr><td class=""lbl"">Date:</td><td class=""val""><b>$(& $enc $Data.LongDate)</b></td><td class=""lbl"">Site:</td><td class=""val fill"">$siteCell</td></tr>")
     [void]$sb.AppendLine("<tr><td class=""lbl"">Technician:</td><td class=""val fill"">$techCell</td><td class=""lbl"">Printed:</td><td class=""val"">$(& $enc $genText)</td></tr>")
     [void]$sb.AppendLine('</table>')
-    [void]$sb.AppendLine('<div class="pm-note">Check tasks off as you complete them; record actual time and notes. Blank rows below are for items that are not on the worksheet.</div>')
-
     # ---- PM checklists ----------------------------------------------------------
     $pmTotal = @($Data.PMs).Count
     [void]$sb.AppendLine("<h2>PM Checklists <span class=""cnt"">($pmTotal)</span></h2>")
@@ -23742,24 +23807,34 @@ table.breaks td { height: 0.46in; }
                 elseif ($st) { $doneN++ }
             }
         }
+        $freq = ConvertTo-PaperCleanCode "$($pm.Frequency)"
         $metaParts = @()
-        if ("$($pm.ChecklistNo)".Trim() -and "$($pm.ChecklistNo)".Trim() -ne '0') { $metaParts += "Checklist No. $($pm.ChecklistNo)" }
+        if ("$($pm.ChecklistNo)".Trim() -and "$($pm.ChecklistNo)".Trim() -ne '0') {
+            $cn = "Checklist No. $($pm.ChecklistNo)"
+            if ($freq) { $cn += " (Freq $freq)" }
+            $metaParts += $cn
+        } elseif ($freq) {
+            $metaParts += "Freq $freq"
+        }
         if ("$($pm.RegNo)".Trim()) { $metaParts += "Reg-WO $($pm.RegNo)" }
-        if ("$($pm.ChecklistDate)".Trim()) { $metaParts += "eMARS $($pm.ChecklistDate)" }
-        if ($pm.EstHours -and [double]$pm.EstHours -gt 0) { $metaParts += ("Est {0} h" -f [double]$pm.EstHours) }
+        if ("$($pm.ChecklistDate)".Trim()) { $metaParts += "Checklist date $($pm.ChecklistDate)" }
+        $pmEstTxt = Format-PaperEstimateHours ([double]$pm.EstHours)
+        if ($pmEstTxt) { $metaParts += "Est $pmEstTxt" }
         if ($taskCount -gt 0) {
             if ($pm.HasStatus) { $metaParts += "$taskCount task(s): $pendingN pending, $doneN done" }
             else { $metaParts += "$taskCount task(s)" }
-            $metaParts += ("$($selected.Count) selected" + $(if ($selected.Count -gt 0) { " (" + $estSelMin + " min)" } else { '' }))
+            if ($selected.Count -gt 0) {
+                $selEstTxt = Format-PaperEstimateMinutes $estSelMin
+                $metaParts += "$($selected.Count) selected" + $(if ($selEstTxt) { " ($selEstTxt)" } else { '' })
+            }
         }
-        $tagHtml = if ($taskCount -gt 0) { '<span class="tag ok">eMARS result</span>' } else { '<span class="tag no">no eMARS result</span>' }
 
         [void]$sb.AppendLine('<div class="pm">')
-        [void]$sb.AppendLine("<div class=""pm-head""><span class=""box"">&#9744;</span> <b>$(& $enc $pm.MachineId)</b> &nbsp;$tagHtml &nbsp;<span class=""pm-meta"">$(& $enc ($metaParts -join ' | '))</span></div>")
+        [void]$sb.AppendLine("<div class=""pm-head""><span class=""box"">&#9744;</span> <b>$(& $enc $pm.MachineId)</b> &nbsp;<span class=""pm-meta"">$(& $enc ($metaParts -join ' | '))</span></div>")
 
         if ($selected.Count -gt 0) {
             [void]$sb.AppendLine('<table class="tasks">')
-            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est min</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
+            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
             [void]$sb.AppendLine('<tbody>')
             $lastGroup = $null
             foreach ($t in $selected) {
@@ -23770,7 +23845,9 @@ table.breaks td { height: 0.46in; }
                     $lastGroup = $grp
                 }
                 $estMin = [int]$t.EstTimeMin
-                [void]$sb.AppendLine("<tr class=""task""><td class=""chk"">&#9744;</td><td>$(& $enc $t.ItemNo)</td><td>$(& $enc $t.Component)</td><td class=""num"">$estMin</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
+                $estTxt = Format-PaperEstimateMinutes $estMin
+                $estCell = if ($estTxt) { & $enc $estTxt } else { '&nbsp;' }
+                [void]$sb.AppendLine("<tr class=""task""><td class=""chk"">&#9744;</td><td>$(& $enc $t.ItemNo)</td><td>$(& $enc $t.Component)</td><td class=""num"">$estCell</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
                 if ($IncludeSteps) {
                     $stepText = "$($t.InstructionText)"
                     if ([string]::IsNullOrWhiteSpace($stepText) -and $t.PSObject.Properties['InstructionHtml'] -and "$($t.InstructionHtml)".Trim()) {
@@ -23786,13 +23863,8 @@ table.breaks td { height: 0.46in; }
             }
             [void]$sb.AppendLine('</tbody></table>')
         } else {
-            if ($taskCount -gt 0) {
-                [void]$sb.AppendLine('<div class="pm-note">No tasks selected for today - use the blank rows below if you want to add any.</div>')
-            } else {
-                [void]$sb.AppendLine('<div class="pm-note">No eMARS checklist result for this PM - write the tasks you complete below.</div>')
-            }
             [void]$sb.AppendLine('<table class="tasks">')
-            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est min</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
+            [void]$sb.AppendLine('<thead><tr><th class="chk">Done</th><th>Item</th><th>Task / Component</th><th class="num">Est</th><th class="num">Actual</th><th>Notes</th></tr></thead>')
             [void]$sb.AppendLine('<tbody>')
             $blankRows = if ($taskCount -gt 0) { 2 } else { 3 }
             for ($b = 0; $b -lt $blankRows; $b++) {
@@ -23800,7 +23872,6 @@ table.breaks td { height: 0.46in; }
             }
             [void]$sb.AppendLine('</tbody></table>')
         }
-        [void]$sb.AppendLine('<div class="pm-foot">PM actual time: ______ h &nbsp;&nbsp; Completed by: ____________________ &nbsp;&nbsp; Notes: ________________________________________________</div>')
         [void]$sb.AppendLine('</div>')
     }
     if ($includedPm -eq 0) {
@@ -23809,9 +23880,9 @@ table.breaks td { height: 0.46in; }
 
     # ---- work orders from the worksheet -----------------------------------------
     $wos = @($Data.WorkOrders)
-    [void]$sb.AppendLine("<h2>Work Orders - from Worksheet <span class=""cnt"">($($wos.Count))</span></h2>")
+    [void]$sb.AppendLine("<h2>Work Orders <span class=""cnt"">($($wos.Count))</span></h2>")
     [void]$sb.AppendLine('<table class="grid">')
-    [void]$sb.AppendLine('<thead><tr><th style="width:0.9in">WO #</th><th style="width:1.15in">Equipment</th><th>Description</th><th class="num" style="width:0.5in">Est h</th><th class="num" style="width:0.6in">Actual h</th><th style="width:1.5in">Notes / parts</th></tr></thead>')
+    [void]$sb.AppendLine('<thead><tr><th style="width:0.85in">WO #</th><th style="width:1.0in">Equipment</th><th>Description</th><th class="num" style="width:1.2in">Est</th><th class="num" style="width:0.6in">Actual h</th><th style="width:1.35in">Notes / parts</th></tr></thead>')
     [void]$sb.AppendLine('<tbody>')
     if ($wos.Count -eq 0) {
         [void]$sb.AppendLine('<tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td class="num">&nbsp;</td><td class="num">&nbsp;</td><td>&nbsp;</td></tr>')
@@ -23821,17 +23892,18 @@ table.breaks td { height: 0.46in; }
             if ("$($wo.PmDescription)".Trim() -and "$($wo.PmDescription)" -ne "$($wo.Description)") { $woDesc += '<div class="sub">' + (& $enc $wo.PmDescription) + '</div>' }
             $woMeta = @()
             if ("$($wo.DueDate)".Trim()) { $woMeta += "Due $($wo.DueDate)" }
-            if ("$($wo.Priority)".Trim()) { $woMeta += "Prio $($wo.Priority)" }
-            if ("$($wo.Route)".Trim()) { $woMeta += "Route $($wo.Route)" }
+            $woPrio = ConvertTo-PaperCleanCode "$($wo.Priority)"
+            if ($woPrio) { $woMeta += "Prio $woPrio" }
             if ($woMeta.Count -gt 0) { $woDesc += '<div class="sub">' + (& $enc ($woMeta -join ' | ')) + '</div>' }
-            $woEst = if ([double]$wo.EstimatedHrs -gt 0) { "$($wo.EstimatedHrs)" } else { '&nbsp;' }
+            $woEstTxt = Format-PaperEstimateHours ([double]$wo.EstimatedHrs)
+            $woEst = if ($woEstTxt) { & $enc $woEstTxt } else { '&nbsp;' }
             [void]$sb.AppendLine("<tr><td>$(& $enc $wo.WorkOrderNo)</td><td>$(& $enc $wo.Machine)</td><td>$woDesc</td><td class=""num"">$woEst</td><td class=""num"">&nbsp;</td><td>&nbsp;</td></tr>")
         }
     }
     [void]$sb.AppendLine('</tbody></table>')
 
     # ---- reactive calls (blank) --------------------------------------------------
-    [void]$sb.AppendLine("<h2>Reactive Calls <span class=""cnt"">(not on the worksheet)</span></h2>")
+    [void]$sb.AppendLine('<h2>Reactive Calls</h2>')
     [void]$sb.AppendLine('<table class="grid fill-table">')
     [void]$sb.AppendLine('<thead><tr><th class="num" style="width:0.25in">#</th><th style="width:0.55in">Time</th><th style="width:1.2in">Equipment (Acronym / No.)</th><th>Problem / work performed</th><th style="width:0.8in">WO #</th><th class="num" style="width:0.45in">Hrs</th><th style="width:1.3in">Notes / parts</th></tr></thead>')
     [void]$sb.AppendLine('<tbody>')
@@ -23841,7 +23913,7 @@ table.breaks td { height: 0.46in; }
     [void]$sb.AppendLine('</tbody></table>')
 
     # ---- new work orders to be created (blank) ----------------------------------
-    [void]$sb.AppendLine("<h2>New Work Orders to be Created <span class=""cnt"">(write up in eMARS later)</span></h2>")
+    [void]$sb.AppendLine('<h2>New Work Orders to be Created</h2>')
     [void]$sb.AppendLine('<table class="grid fill-table">')
     [void]$sb.AppendLine('<thead><tr><th class="num" style="width:0.25in">#</th><th style="width:1.2in">Equipment (Acronym / No.)</th><th>Description / problem found</th><th style="width:0.7in">Priority</th><th class="num" style="width:0.5in">Est h</th><th style="width:1.5in">Notes / parts</th></tr></thead>')
     [void]$sb.AppendLine('<tbody>')
@@ -23852,7 +23924,7 @@ table.breaks td { height: 0.46in; }
 
     # ---- breaks / non-work time (blank) ------------------------------------------
     if ($BreakRows -gt 0) {
-        [void]$sb.AppendLine("<h2>Breaks / Non-Work Time <span class=""cnt"">(write in times; enter in Breaks later)</span></h2>")
+        [void]$sb.AppendLine('<h2>Breaks / Non-Work Time</h2>')
         [void]$sb.AppendLine('<table class="grid breaks">')
         [void]$sb.AppendLine('<thead><tr><th class="num" style="width:0.25in">#</th><th style="width:1.55in">Break</th><th style="width:0.65in">Start</th><th style="width:0.65in">End</th><th class="num" style="width:0.5in">Min</th><th>Notes</th></tr></thead>')
         [void]$sb.AppendLine('<tbody>')
@@ -23875,7 +23947,7 @@ table.breaks td { height: 0.46in; }
     [void]$sb.AppendLine('<h2>Notes</h2>')
     [void]$sb.AppendLine('<div class="notes-box"><div class="rule"></div><div class="rule"></div><div class="rule"></div><div class="rule"></div></div>')
 
-    [void]$sb.AppendLine("<div class=""foot"">Paper template generated $(& $enc $genText) by Parts Management System &nbsp;|&nbsp; PMs: $includedPm of $pmTotal &nbsp;|&nbsp; tasks selected: $selectedTaskCount &nbsp;|&nbsp; worksheet work orders: $($wos.Count) &nbsp;|&nbsp; break rows: $BreakRows &nbsp;|&nbsp; reactive rows: $ReactiveRows &nbsp;|&nbsp; new work-order rows: $NewWorkOrderRows</div>")
+    [void]$sb.AppendLine("<div class=""foot"">Paper template generated $(& $enc $genText) by Parts Management System &nbsp;|&nbsp; PMs: $includedPm of $pmTotal &nbsp;|&nbsp; tasks selected: $selectedTaskCount &nbsp;|&nbsp; work orders: $($wos.Count) &nbsp;|&nbsp; break rows: $BreakRows &nbsp;|&nbsp; reactive rows: $ReactiveRows &nbsp;|&nbsp; new work-order rows: $NewWorkOrderRows</div>")
     [void]$sb.AppendLine('</div>')
     [void]$sb.AppendLine('</body>')
     [void]$sb.AppendLine('</html>')
@@ -23951,10 +24023,10 @@ function Show-PaperTemplateDialog {
     $lvTasks.CheckBoxes = $true
     $lvTasks.FullRowSelect = $true
     $lvTasks.HideSelection = $false
-    $lvTasks.Columns.Add("PM / Task", 280)       | Out-Null
-    $lvTasks.Columns.Add("Details", 520)         | Out-Null
-    $lvTasks.Columns.Add("Est", 55)              | Out-Null
-    $lvTasks.Columns.Add("eMARS Status", 95)     | Out-Null
+    $lvTasks.Columns.Add("PM / Task", 265)       | Out-Null
+    $lvTasks.Columns.Add("Details", 470)         | Out-Null
+    $lvTasks.Columns.Add("Est", 125)             | Out-Null
+    $lvTasks.Columns.Add("Status", 80)           | Out-Null
     Set-ListViewStyle -ListView $lvTasks
     $form.Controls.Add($lvTasks)
 
@@ -24099,7 +24171,7 @@ function Show-PaperTemplateDialog {
     $topBar.Controls.Add($lblTitle)
 
     $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = "Uses the day's worksheet work orders + PM checklists. Uncheck PMs/tasks you won't do; eMARS pending tasks start checked."
+    $lblHint.Text = "Uses the day's worksheet work orders + PM checklists. Tasks ticked on the PM Checklist tab start checked; if none were ticked, pick tasks here."
     $lblHint.Location = New-Object System.Drawing.Point(12, 30)
     $lblHint.Size = New-Object System.Drawing.Size(($clientW - 24), 18)
     $lblHint.Anchor = 'Top,Left,Right'
@@ -24142,7 +24214,7 @@ function Show-PaperTemplateDialog {
     $topBar.Controls.Add($lblWarn)
 
     $lblFootNote = New-Object System.Windows.Forms.Label
-    $lblFootNote.Text = "Worksheet work orders are always included; blank rows are added for breaks, reactive calls and new work orders."
+    $lblFootNote.Text = "Work orders are always included; blank rows are added for breaks, reactive calls and new work orders."
     $lblFootNote.Location = New-Object System.Drawing.Point(12, 100)
     $lblFootNote.Size = New-Object System.Drawing.Size(($clientW - 24), 16)
     $lblFootNote.Anchor = 'Top,Left,Right'
@@ -24171,7 +24243,8 @@ function Show-PaperTemplateDialog {
                 try { $mins += [int]$ti.Task.EstTimeMin } catch { }
             }
         }
-        $lblPick.Text = "Selected: $pmN PM(s), $taskN task(s), est. $mins min"
+        $estTxt = Format-PaperEstimateMinutes $mins
+        $lblPick.Text = "Selected: $pmN PM(s), $taskN task(s)" + $(if ($estTxt) { ", est. $estTxt" } else { '' })
     }.GetNewClosure()
 
     $refreshList = {
@@ -24192,18 +24265,23 @@ function Show-PaperTemplateDialog {
                 foreach ($pm in @($data.PMs)) {
                     $pi = New-Object System.Windows.Forms.ListViewItem("$($pm.MachineId)")
                     $detParts = @()
-                    if ("$($pm.ChecklistNo)".Trim() -and "$($pm.ChecklistNo)".Trim() -ne '0') { $detParts += "Checklist No. $($pm.ChecklistNo)" }
+                    $freq = ConvertTo-PaperCleanCode "$($pm.Frequency)"
+                    if ("$($pm.ChecklistNo)".Trim() -and "$($pm.ChecklistNo)".Trim() -ne '0') {
+                        $cn = "Checklist No. $($pm.ChecklistNo)"
+                        if ($freq) { $cn += " (Freq $freq)" }
+                        $detParts += $cn
+                    } elseif ($freq) {
+                        $detParts += "Freq $freq"
+                    }
                     if ("$($pm.RegNo)".Trim()) { $detParts += "Reg-WO $($pm.RegNo)" }
                     if ("$($pm.ChecklistDate)".Trim()) { $detParts += "eMARS $($pm.ChecklistDate)" }
                     if ($pm.Tasks.Count -gt 0) {
                         $pend = @($pm.Tasks | Where-Object { $_.PSObject.Properties['Status'] -and "$($_.Status)".Trim().ToLower() -eq 'pending' }).Count
                         if ($pm.HasStatus) { $detParts += "$($pm.Tasks.Count) task(s) ($pend pending)" } else { $detParts += "$($pm.Tasks.Count) task(s)" }
-                    } else {
-                        $detParts += "no eMARS checklist result"
                     }
                     $pi.SubItems.Add(($detParts -join '  |  ')) | Out-Null
-                    $pi.SubItems.Add($(if ([double]$pm.EstHours -gt 0) { "$($pm.EstHours) h" } else { '' })) | Out-Null
-                    $pi.SubItems.Add($(if ($pm.HasEmarsResult) { 'eMARS result' } else { 'no result' })) | Out-Null
+                    $pi.SubItems.Add((Format-PaperEstimateHours ([double]$pm.EstHours))) | Out-Null
+                    $pi.SubItems.Add('') | Out-Null
                     $pi.Tag = @{ Kind = 'PM'; Key = $pm.Key; PM = $pm }
                     $pi.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
                     $pi.BackColor = [System.Drawing.Color]::FromArgb(240,244,248)
@@ -24218,7 +24296,7 @@ function Show-PaperTemplateDialog {
                         $det = "$($t.Component)"
                         if ("$($t.PowerState)".Trim()) { $det += "  [$($t.PowerState)]" }
                         $ti.SubItems.Add($det) | Out-Null
-                        $ti.SubItems.Add("$([int]$t.EstTimeMin)") | Out-Null
+                        $ti.SubItems.Add((Format-PaperEstimateMinutes ([int]$t.EstTimeMin))) | Out-Null
                         $stTxt = ''
                         if ($t.PSObject.Properties['Status']) { $stTxt = "$($t.Status)".Trim() }
                         $ti.SubItems.Add($stTxt) | Out-Null
@@ -24230,9 +24308,7 @@ function Show-PaperTemplateDialog {
                 }
             } finally { $lvTasks.EndUpdate() }
 
-            $pmWith = @($data.PMs | Where-Object { $_.HasEmarsResult }).Count
-            $pmNo   = @($data.PMs | Where-Object { -not $_.HasEmarsResult }).Count
-            $lblStatus.Text = ("{0}: {1} PM(s) ({2} with eMARS result, {3} without), {4} worksheet work order(s)." -f $date.ToString('yyyy-MM-dd'), @($data.PMs).Count, $pmWith, $pmNo, @($data.WorkOrders).Count)
+            $lblStatus.Text = ("{0}: {1} PM(s), {2} worksheet work order(s)." -f $date.ToString('yyyy-MM-dd'), @($data.PMs).Count, @($data.WorkOrders).Count)
             $lblWarn.Text = (@($data.Warnings) -join '   ')
         } catch {
             Write-Log "Paper template dialog: refresh failed - $($_.Exception.Message)"

@@ -609,20 +609,20 @@ Reports can be copied to the clipboard or saved under `Work Tracking/Reports/`.
 
 The dialog:
 - **Date** — defaults to the PM Checklist sub-tab's date (then the worksheet date, then today). Changing it reloads the PMs and work orders for that day.
-- **PM / task list** — one checked row per PM, with its eMARS checklist tasks indented underneath. Check or uncheck PMs (a parent toggles all its tasks; checking a task while its PM is unchecked re-checks that PM without changing the other tasks) and uncheck tasks you are not doing today. **eMARS pending tasks start checked; tasks already `done` start unchecked.** If you have already ticked tasks on the PM Checklist tab, those saved selections win instead. **Check All Tasks** / **Clear All Tasks** toggle the whole list.
+- **PM / task list** — one checked row per PM, with its checklist tasks indented underneath. **Tasks you ticked on the PM Checklist tab start checked** (from the checklist's `.session.json`); if you haven't ticked any, none are checked — pick the ones you intend to do here. Check or uncheck PMs (a parent toggles all its tasks; checking a task while its PM is unchecked re-checks that PM without changing the other tasks). **Check All Tasks** / **Clear All Tasks** toggle the whole list.
 - **Include PM task steps (instructions)** — ticked by default; prints each selected task's instruction text under the task. Uncheck for a compact check-off list.
 - **Breaks to show** — default = the number of entries in your configured break schedule (**7** with the default Work Budget: Startup, Paid Break 1, Lunch, Wash-up (lunch), Paid Break 2, Wash-up (end), Paperwork; falls back to 4 when none are configured), 0-20. The first rows print the configured break names plus their default minutes; extra rows are blank.
 - **Reactive call rows** / **New work-order rows** — default **7** each (0-20).
 
 What the printed form contains:
-1. **PM Checklists** — deduplicated PM rows from the worksheet (`RowType` A/B checklist work orders + `PM` placeholders) and archived PM machines for the date. Each PM shows its checklist number, Reg-WO, eMARS date, estimate and task status counts.
-   - PMs with an eMARS checklist result print the selected tasks as tables (`Done` box, item, component, Est min, Actual, Notes), grouped by **Power Off / Power On**, with a PM actual-time / completed-by / notes line.
-   - PMs without an eMARS result (e.g. checklist number `000` or not fetched yet) print three blank task rows.
-   - A PM with tasks but none selected prints a note plus blank task rows.
-2. **Work Orders - from Worksheet** — every `RowType` W row: WO #, equipment, description (plus PM description, due date, priority, route), estimated hours, and blank actual-hours / notes columns.
-3. **Reactive Calls** — numbered blank rows (time, equipment, problem/work performed, WO #, hrs, notes/parts) for calls that are not on the worksheet.
-4. **New Work Orders to be Created** — numbered blank rows (equipment, description/problem found, priority, est. hours, notes/parts) for write-ups to enter in eMARS later.
-5. **Breaks / Non-Work Time** — numbered rows (count = *Breaks to show*) showing the configured break names and default minutes, with blank Start / End / Min / Notes columns to fill in by hand for entering in the Breaks tab later. Set *Breaks to show* to 0 to omit the section.
+- **Header** — date, site, technician, printed timestamp. The site is resolved from your saved eMARS site/subsite ID against the parsed site list (e.g. site `345` → `PITTSBURGH PDC, PA, 15290-9710`; falls back to the archive's site name).
+1. **PM Checklists** — deduplicated PM rows from the worksheet (`RowType` A/B checklist work orders + `PM` placeholders) and archived PM machines for the date. Each PM shows its **Checklist No. with frequency** (e.g. `Checklist No. 37860213 (Freq D)`), Reg-WO, checklist date, estimate, and task/selection counts.
+   - Selected tasks print as tables (`Done` box, item, component, Est, Actual, Notes), grouped by **Power Off / Power On**. Task estimates print in minutes under an hour and `h + min` over an hour (e.g. `16 min`, `1 h 10 min`); PM totals print decimal hours plus the `h + min` conversion (`6.4 h (6 h 24 min)`), or minutes only when under an hour (`30 min`).
+   - PMs with no tasks selected (including PMs with no checklist yet) simply print blank task rows for handwriting.
+2. **Work Orders** — every `RowType` W row: WO #, equipment, description (plus PM description, due date, priority), estimated hours (same hours/minutes conversion), and blank actual-hours / notes columns. The stray trailing backtick eDAC appends to priority/frequency codes is stripped; Route is not printed.
+3. **Reactive Calls** — numbered blank rows (time, equipment, problem/work performed, WO #, hrs, notes/parts).
+4. **New Work Orders to be Created** — numbered blank rows (equipment, description/problem found, priority, est. hours, notes/parts).
+5. **Breaks / Non-Work Time** — numbered rows (count = *Breaks to show*) showing the configured break names and default minutes, with blank Start / End / Min / Notes columns. Set *Breaks to show* to 0 to omit the section.
 6. **Notes** — a ruled blank box, plus a footer with PM / task / work-order / row counts and print timestamp.
 
 Files are saved under `Work Tracking/Paper Templates/` (override with `WorkTracking.PaperTemplatesDirectory` in `Config.json`); the filename is `Paper-Template-<date>-<timestamp>.html`. Nothing is written to eMARS and no network calls are made — it uses the worksheet and PM archive already on disk.
